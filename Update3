@@ -1,0 +1,2645 @@
+-- Versus | By FrostRblx - parry + dodge (Auto-Defend v17) (built from the game's KatanaScript/GreatswordScript) | Mobile-safe (no key/mouse simulation)
+-- v17: auto hit (never swings into a parry/dodge), player outline ESP, instant/spam mode, cooldown bypass (experimental), CombatFeedback hook, simple bubble, anti-bait, range ESP
+print("[AD] start")
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local CAS = game:GetService("ContextActionService")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local isMobile = UserInputService.TouchEnabled and not UserInputService.MouseEnabled
+local T0 = os.clock()
+
+-- the game's own animation folder: AnimationId -> asset name (track names are all just "Animation")
+local animNameById = {}
+local assetNames = {}
+pcall(function()
+    local la = ReplicatedStorage:FindFirstChild("LocalAssets")
+    local folder = la and la:FindFirstChild("Animations")
+    if folder then
+        for _, a in ipairs(folder:GetDescendants()) do
+            if a:IsA("Animation") then
+                animNameById[a.AnimationId] = a.Name
+                assetNames[#assetNames + 1] = a.Name
+            end
+        end
+        table.sort(assetNames)
+    end
+end)
+local GameConfig = ReplicatedStorage:FindFirstChild("Configuration")
+
+local Settings = {
+    AutoDodge = false,      -- turn on from the UI
+    AutoParry = false,
+    AutoHit = false,        -- swing at the nearest enemy in range (never into a parry / dodge)
+    HitRange = 12,          -- studs
+    PlayerESP = true,       -- red outline = enemy, green outline = teammate
+    ESPRange = 60,
+    TeamCheck = true,       -- never defend against teammates (2v2)
+    InstantMode = true,     -- fire on swing start and keep pulsing through the hit window
+    BypassCD = true,        -- experimental: clear local cooldowns before every press
+    PulseGap = 0.05,        -- seconds between presses while a swing is in progress
+    SimpleBubble = false,   -- static circle that just says VERSUS
+    AntiBait = true,        -- (non-instant mode) skip swings that are cancelled / out of reach when they would land
+    ESP = true,             -- draw parry / dodge reach on the floor
+    ESPDetect = false,      -- also draw the (bigger) detect range
+    Debug = false,          -- console prints (the log buffer is always kept)
+    Range = 40,             -- detect range: how far away a swing is noticed
+    ParryReach = 16,        -- horizontal reach the parry has to cover (non-instant mode)
+    DodgeReach = 18,        -- horizontal reach for the dodge (non-instant mode)
+    VertRange = 30,         -- detect height tolerance (+25 extra while anyone is airborne)
+    CloseNoFace = 9,
+    Lookahead = 0.25,       -- predict attacker/me this many seconds ahead (lunges), horizontal only
+    SmartDetect = false,    -- also defend against UNCLASSIFIED animations (can cause false dodges)
+    Learn = true,           -- learn each attack's hit time and auto-correct from hits taken
+    DefaultHit = 0.17,      -- assumed hit time (s) for swings that haven't been measured yet
+    PingComp = true,
+    PingExtra = 0,          -- extra ms added on top of measured ping (for unstable high ping)
+    UseFacing = false,      -- facing check removed: always react
+    FaceAngle = 80,
+    -- parry
+    ParryDelay = 0,         -- fallback delay for attacks that aren't learned yet
+    ParryLead = 0.08,       -- fine-tune: higher = parry earlier (0.08 = centered on the hit)
+    ParryHold = 0.20,
+    -- dodge
+    DodgeDelay = 0,         -- fallback delay for attacks that aren't learned yet
+    DodgeLead = 0.12,       -- dodge starts this long BEFORE the learned hit time
+}
+
+local function newStats()
+    return {
+        triggers = 0, parries = 0, accepted = 0, noCD = 0, dodges = 0, attacks = 0, cancelled = 0, baited = 0,
+        dodgeAccepted = 0, dodgeIgnored = 0, dodgeSuccess = 0, parrySuccess = 0,
+        hits = 0, hitLate = 0, hitEarly = 0, hitInside = 0, hitNoDef = 0, skipped = {},
+    }
+end
+local Stats = newStats()
+
+local lastSkip = { why = "", t = 0 }
+local function skip(reason) -- defense skips (used to explain hits taken)
+    Stats.skipped[reason] = (Stats.skipped[reason] or 0) + 1
+    lastSkip.why = reason
+    lastSkip.t = os.clock()
+end
+
+-- ================================================================
+-- LOG
+-- ================================================================
+local logBuf = {}
+local onLog
+local function log(msg)
+    local line = string.format("[%6.2f] %s", os.clock() - T0, msg)
+    logBuf[#logBuf + 1] = line
+    if #logBuf > 100 then table.remove(logBuf, 1) end
+    if Settings.Debug then print("[AD] " .. msg) end
+    if onLog then onLog() end
+end
+
+local function safeReq(m)
+    if not m then return nil end
+    local ok, r = pcall(require, m)
+    return ok and r or nil
+end
+
+local LM = ReplicatedStorage:FindFirstChild("LocalModules")
+local Backend = LM and LM:FindFirstChild("Backend")
+local Gameplay = LM and LM:FindFirstChild("Gameplay")
+
+local CAU = safeReq(Backend and Backend:FindFirstChild("ContextActionUtility"))
+local SpawnG = safeReq(Gameplay and Gameplay:FindFirstChild("SpawnGuard"))
+local AnimH = safeReq(Backend and Backend:FindFirstChild("AnimationHandler"))
+
+-- learned timing survives re-execution in the same session
+local timing = _G.__AD_Timing or {}
+_G.__AD_Timing = timing
+
+local SAVE_FILE = "AutoDefend_timing.json"
+local dirty = false
+local function markDirty() dirty = true end
+pcall(function()
+    if isfile and readfile and isfile(SAVE_FILE) then
+        local data = HttpService:JSONDecode(readfile(SAVE_FILE))
+        if type(data) == "table" then
+            local n = 0
+            for k, v in pairs(data) do
+                if timing[k] == nil and type(v) == "table" then timing[k] = v; n = n + 1 end
+            end
+            log("loaded " .. n .. " saved animation records")
+        end
+    end
+end)
+
+-- ================================================================
+-- CAPTURE ACTION CALLBACKS
+-- ================================================================
+local DashCallback = _G.__AD_DashCallback
+local ParryCallback = _G.__AD_ParryCallback
+local AttackCallbacks = _G.__AD_AttackCallbacks or {}
+_G.__AD_AttackCallbacks = AttackCallbacks
+local seenActions = {}
+local animSeen = {}
+
+local function looksLikeAttackAction(name)
+    local ln = string.lower(name)
+    if string.find(ln, "parry", 1, true) or string.find(ln, "dodge", 1, true) or string.find(ln, "dash", 1, true) then
+        return false
+    end
+    return string.sub(ln, -3) == "hit" or string.find(ln, "attack", 1, true) ~= nil
+        or string.find(ln, "swing", 1, true) ~= nil or string.find(ln, "punch", 1, true) ~= nil
+end
+
+if CAU and type(CAU) == "table" and not CAU.__ADHooked then
+    CAU.__ADHooked = true
+    local origBind = CAU.BindAction
+    if type(origBind) == "function" then
+        CAU.BindAction = function(...)
+            local args = { ... }
+            local off = (type(args[1]) == "table") and 1 or 0 -- works with : or . calls
+            local name, callback = args[1 + off], args[2 + off]
+            if type(name) == "string" then seenActions[name] = true end
+            if type(callback) == "function" then
+                if name == "KatanaDodge" then
+                    DashCallback = callback
+                    _G.__AD_DashCallback = callback
+                    log("captured KatanaDodge callback")
+                elseif name == "GreatswordParry" then
+                    ParryCallback = callback
+                    _G.__AD_ParryCallback = callback
+                    log("captured GreatswordParry callback")
+                elseif type(name) == "string" and looksLikeAttackAction(name) then
+                    AttackCallbacks[name] = callback
+                    log("captured attack callback: " .. name)
+                end
+            end
+            return origBind(...)
+        end
+    end
+end
+
+-- ================================================================
+-- HELPERS
+-- ================================================================
+local dodgeBusy = false
+local parryBusy = false
+local parryToken = 0
+local defTok = { parry = 0, dodge = 0 } -- newest pending request wins
+local dodgeCdUntil = 0
+local parryOkAt, dodgeOkAt = 0, 0       -- last server-confirmed success
+local lastDefenseAt = 0                                 -- last time a defense was triggered (Auto Hit stays quiet)
+local defUntil = setmetatable({}, { __mode = "k" })     -- enemy character -> parry/dodge buffer end time
+local fireHook = nil                    -- set by the GUI (flash / toast / ESP flash)
+local lastWindow = nil   -- { kind, b, e, anim } = last parry/dodge window I actually opened
+local lastTrigger = setmetatable({}, { __mode = "k" })
+local lastAnimAt = setmetatable({}, { __mode = "k" })
+local recentAttacks = {} -- { ent, name, t }
+
+local function getWeapon()
+    local char = LocalPlayer.Character
+    if not char then return nil, nil end
+    for _, c in ipairs(char:GetChildren()) do
+        if c:IsA("Tool") and (c.Name == "Katana" or c.Name == "Greatsword") then
+            return c.Name, c
+        end
+    end
+    return nil, nil
+end
+
+local function myFight()
+    local c = LocalPlayer.Character
+    return c and c:GetAttribute("Incombat") or nil
+end
+
+local function myRoot()
+    local c = LocalPlayer.Character
+    return c and c:FindFirstChild("HumanoidRootPart") or nil
+end
+
+local function stopParryAnim()
+    local char = LocalPlayer.Character
+    if not char then return end
+    if AnimH then
+        pcall(function() AnimH.StopAnimationType(char, "Parry") end)
+        pcall(function() AnimH.StopAnimationType(char, "ParrySuccess") end)
+    end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local anim = hum and hum:FindFirstChildOfClass("Animator")
+    if anim then
+        for _, t in ipairs(anim:GetPlayingAnimationTracks()) do
+            if t.Animation and string.find(t.Animation.Name, "Parry", 1, true) then
+                pcall(function() t:Stop() end)
+            end
+        end
+    end
+end
+
+local StatsSvc = game:GetService("Stats")
+-- round-trip ping in seconds (GetNetworkPing is one-way, so it is doubled; Data Ping is already round trip)
+local function pingSec()
+    if not Settings.PingComp then return 0 end
+    local rtt = 0
+    local ok, p = pcall(function() return LocalPlayer:GetNetworkPing() end)
+    if ok and type(p) == "number" then rtt = p * 2 end
+    local ok2, dp = pcall(function() return StatsSvc.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+    if ok2 and type(dp) == "number" then rtt = math.max(rtt, dp / 1000) end
+    return rtt + Settings.PingExtra / 1000
+end
+
+-- horizontal velocity only, clamped so jumps / knockback spikes can't throw the prediction off
+local function flatVel(part)
+    local v = part.AssemblyLinearVelocity
+    return Vector3.new(math.clamp(v.X, -40, 40), 0, math.clamp(v.Z, -40, 40))
+end
+
+-- horizontal distance (predicted `ahead` seconds) + current height difference between an entity and me
+local function horizDist(ent, ahead)
+    local root, hrp = myRoot(), ent:FindFirstChild("HumanoidRootPart")
+    if not root or not hrp then return math.huge, 0 end
+    ahead = ahead or 0
+    local rel = (hrp.Position + flatVel(hrp) * ahead) - (root.Position + flatVel(root) * ahead)
+    return Vector3.new(rel.X, 0, rel.Z).Magnitude, math.abs(hrp.Position.Y - root.Position.Y)
+end
+
+-- airborne = vertical speed or no floor (state is not reliable for other players, so velocity is used too)
+local function isAirborne(ent)
+    local hrp = ent:FindFirstChild("HumanoidRootPart")
+    if hrp and math.abs(hrp.AssemblyLinearVelocity.Y) > 6 then return true end
+    local h = ent:FindFirstChildOfClass("Humanoid")
+    return h ~= nil and h.FloorMaterial == Enum.Material.Air
+end
+
+-- can this attacker actually hit me `ahead` seconds from now? (horizontal reach + sane height)
+local function inReach(ent, reach, ahead)
+    local d, dy = horizDist(ent, ahead)
+    local vlim = 12
+    local me = LocalPlayer.Character
+    if isAirborne(ent) or (me and isAirborne(me)) then vlim = vlim + 14 end
+    return (d <= reach + 1.5 and dy <= vlim), d
+end
+
+-- seconds a swing has been playing (uses the track's own clock, so speed changes / lag don't matter)
+local function elapsedOf(track, animStart)
+    if track then
+        local ok, tp = pcall(function() return track.TimePosition end)
+        if ok and type(tp) == "number" and track.IsPlaying then
+            return tp / math.max(track.Speed, 0.05)
+        end
+    end
+    return os.clock() - (animStart or os.clock())
+end
+
+-- ---------------- team check (2v2) ----------------
+local TEAM_ATTRS = { "Team", "TeamId", "TeamName", "TeamColor", "Side", "Party", "Squad" }
+local GENERIC_TEAM = { [""] = true, none = true, neutral = true, ["0"] = true, ["false"] = true }
+
+local function teamTags(inst)
+    local t = {}
+    if inst then
+        for _, n in ipairs(TEAM_ATTRS) do
+            local v = inst:GetAttribute(n)
+            if v ~= nil then t[n] = tostring(v) end
+        end
+    end
+    return t
+end
+
+local function isTeammate(ent)
+    local plr = Players:GetPlayerFromCharacter(ent)
+    if not plr or plr == LocalPlayer then return false end -- bots are never teammates
+    if LocalPlayer.Team and plr.Team and LocalPlayer.Team == plr.Team and not LocalPlayer.Neutral then
+        return true
+    end
+    local pairsToCheck = { { LocalPlayer, plr }, { LocalPlayer.Character, ent } }
+    for _, pr in ipairs(pairsToCheck) do
+        local a, b = teamTags(pr[1]), teamTags(pr[2])
+        for k, v in pairs(a) do
+            if b[k] ~= nil and b[k] == v and not GENERIC_TEAM[string.lower(v)] then return true end
+        end
+    end
+    return false
+end
+
+-- ================================================================
+-- FIRING GAME ACTIONS (callback -> CAS call)
+-- ================================================================
+local function actionBound(name)
+    local ok, info = pcall(function() return CAS:GetAllBoundActionInfo() end)
+    if ok and type(info) == "table" then return info[name] end
+    return nil
+end
+
+-- Only uses the game's own action callback (or CAS:CallFunction). Never simulates keys/mouse/touch,
+-- so it cannot interfere with the mobile thumbstick.
+local function sendAction(name, cb, state)
+    if cb then
+        local ok = pcall(cb, name, state, nil)
+        if ok then return true, "callback" end
+    end
+    if actionBound(name) then
+        local ok = pcall(function() CAS:CallFunction(name, state, nil) end)
+        if ok then return true, "CAS:CallFunction" end
+    end
+    return false, "no way to fire '" .. tostring(name) .. "' (callback not captured yet; re-equip the weapon)"
+end
+
+-- ---------------- instant / spam helpers ----------------
+local function clearParryCD()
+    local c = LocalPlayer.Character
+    if c and c:GetAttribute("ParryCD") ~= nil then pcall(function() c:SetAttribute("ParryCD", nil) end) end
+end
+
+local dodgeFlagLogged = false
+-- the game's Dash keeps a "ready" boolean in an upvalue; set it back to true so it accepts the next press
+local function resetDodgeFlags()
+    dodgeCdUntil = 0
+    local cb = DashCallback
+    if not cb then return end
+    local gu = (debug and debug.getupvalues) or getupvalues
+    local su = (debug and debug.setupvalue) or setupvalue
+    if not (gu and su) then return end
+    local ok, ups = pcall(gu, cb)
+    if not ok or type(ups) ~= "table" then return end
+    for i = 1, 60 do
+        if type(ups[i]) == "boolean" then -- first boolean upvalue = ready flag
+            if ups[i] == false then pcall(su, cb, i, true) end
+            if not dodgeFlagLogged then dodgeFlagLogged = true; log("dodge ready-flag found at upvalue #" .. i) end
+            return
+        end
+    end
+end
+
+local function pressBlock(kind)
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return "dead" end
+    if char:GetAttribute("Stunned") then return "stunned" end
+    if char:GetAttribute("Finisher") then return "finisher" end
+    if SpawnG and SpawnG.IsGuarded(char) then return "spawn guard" end
+    if kind == "parry" then
+        if getWeapon() ~= "Greatsword" then return "no greatsword" end
+        if not ParryCallback and not actionBound("GreatswordParry") then return "no parry action" end
+        if not Settings.BypassCD and char:GetAttribute("ParryCD") ~= nil then return "parry on cooldown" end
+    else
+        if getWeapon() ~= "Katana" then return "no katana" end
+        if not DashCallback and not actionBound("KatanaDodge") then return "no dodge action" end
+        if not Settings.BypassCD and os.clock() < dodgeCdUntil then return "dodge on cooldown" end
+    end
+    return nil
+end
+
+-- ================================================================
+-- ATTACK DETECTION
+-- ================================================================
+local ATTACK_WORDS = { "swing", "slash", "attack", "katana", "greatsword", "slam", "m1", "combo", "heavy", "strike", "thrust", "overhead", "hit" }
+local IGNORE_WORDS = { "parry", "block", "dodge", "dash", "roll", "evade", "sidestep", "idle", "walk", "run", "react", "stun", "hurt", "flinch", "knock", "equip", "jump", "fall", "gethit", "gothit", "damaged", "death", "die", "ragdoll", "emote", "taunt", "dance" }
+local MARKERS = { "startHitDetection", "Hit", "Damage", "Hitbox", "Strike", "Attack", "Swing", "Slash", "HitStart", "Impact", "DamageStart" }
+
+local function isAttackAnim(name)
+    name = string.lower(name)
+    for _, w in ipairs(IGNORE_WORDS) do
+        if string.find(name, w, 1, true) then return false end
+    end
+    for _, w in ipairs(ATTACK_WORDS) do
+        if string.find(name, w, 1, true) then return true end
+    end
+    return false
+end
+
+local function isAttackTrack(track)
+    local a = track.Animation
+    if not a then return false end
+    if isAttackAnim(a.Name) then return true end
+    if Settings.SmartDetect then
+        local ln = string.lower(a.Name)
+        for _, w in ipairs(IGNORE_WORDS) do
+            if string.find(ln, w, 1, true) then return false end
+        end
+        local ok, v = pcall(function() return track.Priority.Value end)
+        if ok and type(v) == "number" and v >= 2 and v < 100 then return true end -- Action..Action4
+    end
+    return false
+end
+
+local ASSET_DEFENSE = { "dash", "parry", "block", "dodge", "roll", "evade" }
+local ASSET_OTHER = { "idle", "unsheathe", "equip", "stowed", "emote", "run", "walk", "jump", "fall" }
+local ASSET_ATTACK = { "swing", "slash", "slam", "attack", "heavy", "strike", "thrust", "overhead", "m1" }
+
+-- classify an animation by its real asset name ("attack" / "defense" / "other" / nil if unknown)
+local function assetClass(aid)
+    local n = animNameById[aid]
+    if not n then return nil, nil end
+    local ln = string.lower(n)
+    for _, w in ipairs(ASSET_DEFENSE) do if string.find(ln, w, 1, true) then return "defense", n end end
+    for _, w in ipairs(ASSET_OTHER) do if string.find(ln, w, 1, true) then return "other", n end end
+    for _, w in ipairs(ASSET_ATTACK) do if string.find(ln, w, 1, true) then return "attack", n end end
+    return "other", n
+end
+
+local function isValidTarget(ent)
+    if ent == LocalPlayer.Character then return false end
+    local hum = ent:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    if not ent:FindFirstChild("HumanoidRootPart") then return false end
+    local d, dy = horizDist(ent, Settings.Lookahead)
+    local vtol = Settings.VertRange
+    local me = LocalPlayer.Character
+    if isAirborne(ent) or (me and isAirborne(me)) then vtol = vtol + 25 end -- jumping: height means nothing
+    if d > Settings.Range or dy > vtol then return false end
+    local fight, entFight = myFight(), ent:GetAttribute("Incombat")
+    if fight and entFight and entFight ~= fight then return false end
+    return true
+end
+
+local function isFacingMe(ent)
+    if not Settings.UseFacing then return true end
+    local hrp, root = ent:FindFirstChild("HumanoidRootPart"), myRoot()
+    if not hrp or not root then return true end
+    if isAirborne(ent) then return true end
+    if horizDist(ent, 0) < Settings.CloseNoFace then return true end
+    local to = Vector3.new(root.Position.X - hrp.Position.X, 0, root.Position.Z - hrp.Position.Z)
+    local look = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z)
+    if to.Magnitude < 0.5 or look.Magnitude < 0.01 then return true end
+    return math.deg(math.acos(math.clamp(look.Unit:Dot(to.Unit), -1, 1))) <= Settings.FaceAngle
+end
+
+-- ================================================================
+-- TIMING (learned hit time per attack animation)
+-- ================================================================
+-- the game's real parry window (seconds), falls back to the hold setting
+local function parryWindow()
+    local gt = GameConfig and GameConfig:GetAttribute("Greatsword_Parry_Time")
+    return (type(gt) == "number" and gt > 0) and gt or Settings.ParryHold
+end
+
+-- when (seconds after the swing started) the defense should be pressed; nil if this swing isn't learned
+local function fireAtFor(kind, animName)
+    local rec = animName and timing[animName]
+    if Settings.Learn and rec then
+        local bias = (kind == "parry") and (rec.pbias or 0) or (rec.dbias or 0)
+        if kind == "dodge" and rec.dodgeOk then
+            return math.max(0, rec.dodgeOk + bias), true
+        end
+        if rec.hit then
+            local lead = (kind == "parry") and (parryWindow() * 0.5 + Settings.ParryLead - 0.08) or Settings.DodgeLead
+            return math.max(0, rec.hit - lead - pingSec() + bias), true
+        end
+    end
+    return nil, false
+end
+
+local recentSeen = {}
+local function noteSeen(label)
+    local now = os.clock()
+    recentSeen[#recentSeen + 1] = { label = label, t = now }
+    while #recentSeen > 0 and now - recentSeen[1].t > 2 do table.remove(recentSeen, 1) end
+end
+
+local function noteAttack(ent, name, label)
+    local now = os.clock()
+    recentAttacks[#recentAttacks + 1] = { ent = ent, name = name, label = label, t = now }
+    while #recentAttacks > 0 and now - recentAttacks[1].t > 3 do
+        table.remove(recentAttacks, 1)
+    end
+end
+
+-- ================================================================
+-- ACTIONS
+-- ================================================================
+local function stillThreat(ent, track)
+    if track and not track.IsPlaying then return false, "bait: swing cancelled" end
+    if ent then
+        if not ent.Parent then return false, "attacker left" end
+        local hum = ent:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then return false, "attacker dead" end
+        if ent:GetAttribute("Stunned") then return false, "attacker stunned" end
+    end
+    return true
+end
+
+local function cooling(kind)
+    if kind == "parry" then
+        local c = LocalPlayer.Character
+        if c and c:GetAttribute("ParryCD") ~= nil then return "parry on cooldown" end
+    elseif os.clock() < dodgeCdUntil then
+        return "dodge on cooldown"
+    end
+    return nil
+end
+
+-- (non-instant mode) Watches the swing every frame until the moment to press.
+-- Returns true, lateSeconds, learned  -or-  false, reason.
+local function planShot(kind, myTok, animName, track, ent, animStart)
+    animStart = animStart or os.clock()
+    local reach = (kind == "parry") and Settings.ParryReach or Settings.DodgeReach
+    local grace = (kind == "parry") and math.max(0.04, parryWindow() * 0.35) or 0.08
+    local base = (kind == "parry") and Settings.ParryDelay or Settings.DodgeDelay
+    local t0 = os.clock()
+    local lastEl, unl = 0, nil
+    while true do
+        if defTok[kind] ~= myTok then return false, "superseded" end
+        local alive, why = stillThreat(ent, track)
+        if not alive then return false, why end
+        local el = elapsedOf(track, animStart)
+        if el + 0.06 < lastEl then return false, "bait: swing restarted" end
+        lastEl = math.max(lastEl, el)
+
+        local at, learned = fireAtFor(kind, animName)
+        if not learned then
+            unl = unl or (el + math.max(0, base - pingSec()))
+            at = unl
+        end
+
+        if el >= at then
+            local rec = animName and timing[animName]
+            local hitT = (rec and rec.hit) or (at + 0.1)
+            local remain = math.clamp(hitT - el, 0, 0.6)
+            local cool = cooling(kind)
+            local reachOk, d = true, 0
+            if ent and Settings.AntiBait then reachOk, d = inReach(ent, reach, remain) end
+            if reachOk and not cool then return true, el - at, learned end
+            if el - at > grace or el > hitT + 0.15 then
+                if cool then return false, cool end
+                return false, string.format("bait: out of reach (%.0f > %.0f studs)", d, reach)
+            end
+        end
+        if os.clock() - t0 > 3 then return false, "timeout" end
+        task.wait()
+    end
+end
+
+local function dodgeBlockReason()
+    if dodgeBusy then return "dodge busy" end
+    if getWeapon() ~= "Katana" then return "no katana" end
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return "dead" end
+    if char:GetAttribute("Stunned") then return "stunned" end
+    if char:GetAttribute("Finisher") then return "finisher" end
+    if SpawnG and SpawnG.IsGuarded(char) then return "spawn guard" end
+    if not DashCallback and not actionBound("KatanaDodge") then return "no dodge action" end
+    return nil
+end
+
+local pendingDodge = nil
+local lastDodge = nil
+
+local function performDodge(animName, track, ent, animStart, reason)
+    local why = dodgeBlockReason()
+    if why then skip(why) return false, why end
+    defTok.dodge = defTok.dodge + 1
+    local myTok = defTok.dodge
+
+    task.spawn(function()
+        local ok, late, learned = planShot("dodge", myTok, animName, track, ent, animStart)
+        if not ok then
+            if late ~= "superseded" then
+                Stats.cancelled = Stats.cancelled + 1
+                if string.sub(late, 1, 4) == "bait" then Stats.baited = Stats.baited + 1 end
+                skip(late)
+                log("dodge held back: " .. late)
+            end
+            return
+        end
+        local char = LocalPlayer.Character
+        if not char or char:GetAttribute("Stunned") or dodgeBusy then return end
+        dodgeBusy = true
+        Stats.dodges = Stats.dodges + 1
+        if fireHook then fireHook("dodge") end
+        local b = os.clock()
+        local pd = { t = b, anim = animName, off = elapsedOf(track, animStart) }
+        pendingDodge = pd
+        local sent, how = sendAction("KatanaDodge", DashCallback, Enum.UserInputState.Begin)
+        if not sent then
+            log("dodge failed: " .. tostring(how))
+            pendingDodge = nil
+        end
+        log(string.format("%s -> DODGE (%+.0fms vs plan%s)", reason or "dodge", late * 1000, learned and ", learned" or ""))
+        task.delay(0.05, function() sendAction("KatanaDodge", DashCallback, Enum.UserInputState.End) end)
+        task.delay(0.35, function()
+            if pendingDodge == pd then
+                pendingDodge = nil
+                Stats.dodgeIgnored = Stats.dodgeIgnored + 1
+                skip("game ignored dodge (cooldown/guard)")
+                log("dodge ignored by the game (still on cooldown or guarded)")
+            end
+        end)
+        task.wait(0.15)
+        dodgeBusy = false
+    end)
+    return true
+end
+
+local function parryBlockReason()
+    if parryBusy then return "parry busy" end
+    if getWeapon() ~= "Greatsword" then return "no greatsword" end
+    local char = LocalPlayer.Character
+    if not char then return "no char" end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return "dead" end
+    if char:GetAttribute("Stunned") then return "stunned" end
+    if char:GetAttribute("Finisher") then return "finisher" end
+    if SpawnG and SpawnG.IsGuarded(char) then return "spawn guard" end
+    if not ParryCallback and not actionBound("GreatswordParry") then return "no parry action" end
+    return nil
+end
+
+local function performParry(animName, track, ent, animStart, reason)
+    local why = parryBlockReason()
+    if why then skip(why) return false, why end
+    defTok.parry = defTok.parry + 1
+    local myTok = defTok.parry
+
+    task.spawn(function()
+        local ok, late, learned = planShot("parry", myTok, animName, track, ent, animStart)
+        if not ok then
+            if late ~= "superseded" then
+                Stats.cancelled = Stats.cancelled + 1
+                if string.sub(late, 1, 4) == "bait" then Stats.baited = Stats.baited + 1 end
+                skip(late)
+                log("parry held back: " .. late)
+            end
+            return
+        end
+        local char = LocalPlayer.Character
+        if not char or char:GetAttribute("Stunned") or parryBusy then return end
+        parryBusy = true
+        parryToken = parryToken + 1
+        local myToken = parryToken
+        Stats.parries = Stats.parries + 1
+        if fireHook then fireHook("parry") end
+
+        local hold = math.max(Settings.ParryHold, parryWindow() + 0.03)
+        local gameTime = GameConfig and GameConfig:GetAttribute("Greatsword_Parry_Time")
+        local b = os.clock()
+        lastWindow = { kind = "parry", b = b, e = b + (type(gameTime) == "number" and gameTime or hold), anim = animName }
+        local sent, how = sendAction("GreatswordParry", ParryCallback, Enum.UserInputState.Begin)
+        if not sent then log("parry failed: " .. tostring(how)) end
+        log(string.format("%s -> PARRY (%+.0fms vs plan%s)", reason or "parry", late * 1000, learned and ", learned" or ""))
+
+        task.wait(hold)
+        sendAction("GreatswordParry", ParryCallback, Enum.UserInputState.End)
+
+        task.wait(0.05)
+        local c = LocalPlayer.Character
+        if c and c:GetAttribute("ParryCD") ~= nil then
+            Stats.accepted = Stats.accepted + 1
+        else
+            Stats.noCD = Stats.noCD + 1
+            log("parry sent (" .. tostring(how) .. ") but no ParryCD appeared")
+        end
+        parryBusy = false
+        task.delay(0.5, function()
+            if myToken == parryToken then stopParryAnim() end
+        end)
+    end)
+    return true
+end
+
+local pressId = { parry = 0 }
+
+-- Instant / spam scheduler: presses from the start of the swing and keeps pulsing until just after the hit.
+-- A swing that restarts or a new swing replaces the old pulse, so feints can't burn anything.
+local function pulseLoop(kind, animName, track, ent, animStart, reason)
+    defTok[kind] = defTok[kind] + 1
+    local myTok = defTok[kind]
+    animStart = animStart or os.clock()
+    task.spawn(function()
+        local rec = animName and timing[animName]
+        local hitT = (rec and rec.hit) or Settings.DefaultHit
+        local ping = pingSec()
+        local W = parryWindow()
+        local startAt, stopAt
+        if kind == "parry" then
+            startAt = Settings.BypassCD and 0 or math.max(0, hitT - ping - W * 0.6)
+            stopAt = hitT + 0.25 + ping
+        else
+            local at = (rec and rec.dodgeOk) or (hitT - Settings.DodgeLead)
+            startAt = math.max(0, at - ping - 0.1)
+            stopAt = hitT + 0.12 + ping * 0.5
+        end
+        local presses, blockedWhy = 0, nil
+        local t0 = os.clock()
+        while defTok[kind] == myTok and os.clock() - t0 < 3 do
+            if (kind == "parry" and parryOkAt or dodgeOkAt) > t0 then break end -- server confirmed: stop spamming
+            if not stillThreat(ent, track) then break end
+            local el = elapsedOf(track, animStart)
+            if el > stopAt then break end
+            if el < startAt then
+                task.wait()
+            else
+                local why = pressBlock(kind)
+                if why then
+                    blockedWhy = why
+                    task.wait()
+                else
+                    presses = presses + 1
+                    if presses == 1 then
+                        if kind == "parry" then Stats.parries = Stats.parries + 1 else Stats.dodges = Stats.dodges + 1 end
+                        if fireHook then fireHook(kind) end
+                    end
+                    if kind == "parry" then
+                        if Settings.BypassCD then clearParryCD() end
+                        pressId.parry = pressId.parry + 1
+                        local id = pressId.parry
+                        local b = os.clock()
+                        lastWindow = { kind = "parry", b = b, e = b + W, anim = animName }
+                        task.spawn(sendAction, "GreatswordParry", ParryCallback, Enum.UserInputState.Begin)
+                        task.wait(math.max(0.05, W + 0.03))
+                        if pressId.parry == id then
+                            sendAction("GreatswordParry", ParryCallback, Enum.UserInputState.End)
+                        end
+                        task.wait(Settings.PulseGap)
+                    else
+                        if Settings.BypassCD then resetDodgeFlags() end
+                        pendingDodge = { t = os.clock(), anim = animName, off = el }
+                        task.spawn(sendAction, "KatanaDodge", DashCallback, Enum.UserInputState.Begin)
+                        task.delay(0.04, function() sendAction("KatanaDodge", DashCallback, Enum.UserInputState.End) end)
+                        task.wait(math.max(0.08, Settings.PulseGap))
+                    end
+                end
+            end
+        end
+        if presses > 0 then
+            if kind == "parry" then Stats.accepted = Stats.accepted + 1 end
+            log(string.format("%s -> %s x%d (instant)", reason or kind, string.upper(kind), presses))
+        elseif blockedWhy then
+            skip(blockedWhy)
+            log((reason or kind) .. " -> " .. kind .. " blocked: " .. blockedWhy)
+        end
+    end)
+end
+
+-- instant mode ignores height / lookahead entirely (spam jumping can't hide an attacker)
+local function nearEnough(ent)
+    if ent == LocalPlayer.Character then return false end
+    local hum = ent:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    local hrp, root = ent:FindFirstChild("HumanoidRootPart"), myRoot()
+    if not hrp or not root then return false end
+    local rel = hrp.Position - root.Position
+    if Vector3.new(rel.X, 0, rel.Z).Magnitude > Settings.Range + 15 then return false end
+    local fight, entFight = myFight(), ent:GetAttribute("Incombat")
+    if fight and entFight and entFight ~= fight then return false end
+    return true
+end
+
+local function triggerDefense(ent, reason, animName, track, animStart)
+    if not (Settings.AutoDodge or Settings.AutoParry) then return end
+    if not ent or not ent.Parent then return end
+    if Settings.TeamCheck and isTeammate(ent) then skip("teammate") return end
+    local fast = Settings.InstantMode
+    if fast then
+        if not nearEnough(ent) then return end
+    elseif not isValidTarget(ent) then
+        return
+    end
+    if Players:GetPlayerFromCharacter(ent) and ent:GetAttribute("Incombat") == nil then
+        skip("attacker not in combat (lobby swing)")
+        return
+    end
+
+    local now = os.clock()
+    if lastTrigger[ent] and now - lastTrigger[ent] < (fast and 0.02 or 0.12) then return end
+    lastTrigger[ent] = now
+
+    lastDefenseAt = now -- Auto Hit stays quiet while a defense runs
+    local weapon = getWeapon()
+    local full = reason .. " from " .. ent.Name
+    if weapon == "Katana" and Settings.AutoDodge then
+        Stats.triggers = Stats.triggers + 1
+        if fast then
+            pulseLoop("dodge", animName, track, ent, animStart, full)
+        else
+            if not isFacingMe(ent) then skip("dodge not facing") return end
+            local ok, why = performDodge(animName, track, ent, animStart, full)
+            if not ok then log(full .. " -> dodge blocked: " .. tostring(why)) end
+        end
+    elseif weapon == "Greatsword" and Settings.AutoParry then
+        Stats.triggers = Stats.triggers + 1
+        if fast then
+            pulseLoop("parry", animName, track, ent, animStart, full)
+        else
+            if not isFacingMe(ent) then skip("parry not facing") return end
+            local ok, why = performParry(animName, track, ent, animStart, full)
+            if not ok then log(full .. " -> parry blocked: " .. tostring(why)) end
+        end
+    end
+end
+
+-- ================================================================
+-- LEARNING FROM HITS TAKEN
+-- ================================================================
+local lastDamageAt = 0
+local function onDamaged(amount)
+    local t = os.clock()
+    if t - lastDamageAt < 0.12 then return end
+    lastDamageAt = t
+    Stats.hits = Stats.hits + 1
+
+    local root = myRoot()
+    local best, bestErr, bestDt
+    for i = #recentAttacks, 1, -1 do
+        local r = recentAttacks[i]
+        local dt = t - r.t
+        if dt >= 0 and dt <= 1.8 and r.ent.Parent then
+            local hrp = r.ent:FindFirstChild("HumanoidRootPart")
+            local near = (not root) or (hrp and (hrp.Position - root.Position).Magnitude <= Settings.Range + 15)
+            if near and ((timing[r.name] and timing[r.name].attack == true) or Settings.SmartDetect) then
+                local rec = timing[r.name]
+                local err = (rec and rec.hit) and math.abs(dt - rec.hit) or (0.4 + dt * 0.2)
+                if not bestErr or err < bestErr then best, bestErr, bestDt = r, err, dt end
+            end
+        end
+    end
+
+    if not best then
+        local seenLbl, uniq = {}, {}
+        for _, r in ipairs(recentSeen) do
+            if t - r.t <= 0.7 and not uniq[r.label] then uniq[r.label] = true; seenLbl[#seenLbl + 1] = r.label end
+        end
+        log(string.format("HIT -%.0fhp but no classified attack anim. Unclassified anims just before: %s", amount,
+            #seenLbl > 0 and table.concat(seenLbl, ", ") or "none"))
+        return
+    end
+
+    local rec = timing[best.name]
+    if not rec then rec = { n = 0, pbias = 0, dbias = 0 }; timing[best.name] = rec end
+    if Settings.Learn and not (rec.src and string.sub(rec.src, 1, 6) == "marker") then
+        rec.hit = rec.hit and (rec.hit * 0.5 + bestDt * 0.5) or bestDt
+        rec.src = "damage"
+        if rec.attack == nil then rec.attack = true end
+    end
+    rec.n = (rec.n or 0) + 1
+
+    local w = lastWindow
+    local verdict
+    if w and w.anim == best.name and w.b >= best.t - 0.01 and t - w.b < 2.5 then
+        local key = (w.kind == "parry") and "pbias" or "dbias"
+        local cur = rec[key] or 0
+        if t < w.b then
+            Stats.hitLate = Stats.hitLate + 1
+            local late = w.b - t
+            if Settings.Learn then rec[key] = math.clamp(cur - math.min(0.25, late + 0.03), -0.6, 0.6) end
+            verdict = string.format("%s was LATE by %.0fms -> bias now %.0fms", w.kind, late * 1000, (rec[key] or 0) * 1000)
+        elseif t > w.e then
+            Stats.hitEarly = Stats.hitEarly + 1
+            local early = t - w.e
+            if Settings.Learn then rec[key] = math.clamp(cur + math.min(0.25, early + 0.03), -0.6, 0.6) end
+            verdict = string.format("%s was EARLY by %.0fms -> bias now %.0fms", w.kind, early * 1000, (rec[key] or 0) * 1000)
+        else
+            Stats.hitInside = Stats.hitInside + 1
+            verdict = w.kind .. " window was active but I still got hit (game rejected it?)"
+        end
+    else
+        Stats.hitNoDef = Stats.hitNoDef + 1
+        local why = (t - lastSkip.t < 2) and lastSkip.why or "no defense attempted (off / wrong weapon / not detected)"
+        verdict = "no defense: " .. why
+    end
+
+    markDirty()
+    log(string.format("HIT -%.0fhp by %s anim=%s at +%.0fms | %s", amount, best.ent.Name, best.label or best.name, bestDt * 1000, verdict))
+end
+
+-- ================================================================
+-- DODGE / PARRY FEEDBACK FROM THE GAME
+-- ================================================================
+local function onMyAnim(track)
+    local n = animNameById[track.Animation.AnimationId]
+    if not n then return end
+    local ln = string.lower(n)
+    if string.find(ln, "dash", 1, true) and not string.find(ln, "success", 1, true) then
+        local pd = pendingDodge
+        local now = os.clock()
+        if pd and now - pd.t < 0.4 then
+            pendingDodge = nil
+            Stats.dodgeAccepted = Stats.dodgeAccepted + 1
+            lastWindow = { kind = "dodge", b = now, e = now + 0.3, anim = pd.anim }
+            lastDodge = { t = now, anim = pd.anim, off = pd.off }
+            -- the game puts the dodge on cooldown (in combat only) until the cooldown ends or a dodge succeeds
+            local cd = GameConfig and GameConfig:GetAttribute("Katana_Dodge_CD")
+            if myFight() and type(cd) == "number" then dodgeCdUntil = now + cd end
+        end
+    end
+end
+
+local function onDodgeSuccess()
+    dodgeOkAt = os.clock()
+    Stats.dodgeSuccess = Stats.dodgeSuccess + 1
+    dodgeCdUntil = 0 -- the game resets the dodge cooldown on a successful dodge
+    local d = lastDodge
+    local msg = "DODGE SUCCESS"
+    if d and os.clock() - d.t < 1.2 and d.off and d.anim then
+        local rec = timing[d.anim]
+        if rec then
+            rec.dodgeOk = rec.dodgeOk and (rec.dodgeOk * 0.5 + d.off * 0.5) or d.off
+            rec.dbias = 0
+            markDirty()
+            msg = msg .. string.format(" (dodged %.0fms after the swing started - remembered)", d.off * 1000)
+        end
+    end
+    log(msg)
+end
+
+local hookedRemotes = {}
+local function hookToolRemotes()
+    local _, tool = getWeapon()
+    local sys = tool and tool:FindFirstChild("Systems")
+    if not sys then return end
+    for _, r in ipairs(sys:GetChildren()) do
+        if r:IsA("RemoteEvent") and not hookedRemotes[r] then
+            local ln = string.lower(r.Name)
+            if string.find(ln, "dodge", 1, true) then
+                hookedRemotes[r] = true
+                r.OnClientEvent:Connect(onDodgeSuccess)
+                log("hooked " .. r.Name)
+            elseif string.find(ln, "parry", 1, true) then
+                hookedRemotes[r] = true
+                r.OnClientEvent:Connect(function()
+                    Stats.parrySuccess = Stats.parrySuccess + 1
+                    parryOkAt = os.clock()
+                    log("PARRY SUCCESS (server confirmed)")
+                end)
+                log("hooked " .. r.Name)
+            end
+        end
+    end
+end
+
+-- the game's own combat feedback event ("ParrySuccess" / "GotHit" / "Hit" ...)
+local feedbackHooked = false
+local function hookFeedback()
+    if feedbackHooked then return end
+    local ev = ReplicatedStorage:FindFirstChild("Events")
+    local cf = ev and ev:FindFirstChild("CombatFeedback")
+    if not cf then return end
+    feedbackHooked = true
+    cf.OnClientEvent:Connect(function(kind)
+        if kind == "ParrySuccess" then
+            parryOkAt = os.clock()
+            log("PARRY SUCCESS (CombatFeedback)")
+        elseif kind == "GotHit" then
+            onDamaged(0) -- server-confirmed hit; deduped against the health-change hook
+        end
+    end)
+    log("hooked CombatFeedback")
+end
+
+-- ---------------- auto hit ----------------
+local function isDefending(ent)
+    if (defUntil[ent] or 0) > os.clock() then return true end
+    local hum = ent:FindFirstChildOfClass("Humanoid")
+    local an = hum and hum:FindFirstChildOfClass("Animator")
+    if an then
+        for _, t in ipairs(an:GetPlayingAnimationTracks()) do
+            local n = t.Animation and animNameById[t.Animation.AnimationId]
+            if n then
+                local ln = string.lower(n)
+                if string.find(ln, "parry", 1, true) or string.find(ln, "dash", 1, true) then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function allCharacters()
+    local list = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then list[#list + 1] = p.Character end
+    end
+    local bots = workspace:FindFirstChild("AIBots")
+    if bots then
+        for _, m in ipairs(bots:GetChildren()) do
+            if m:IsA("Model") then list[#list + 1] = m end
+        end
+    end
+    return list
+end
+
+local lastHitAt = 0
+task.spawn(function()
+    while true do
+        task.wait(0.03)
+        if not Settings.AutoHit then continue end
+        local w = getWeapon()
+        local char, root = LocalPlayer.Character, myRoot()
+        if not w or not char or not root or char:GetAttribute("Incombat") == nil then continue end
+        if char:GetAttribute("Stunned") or char:GetAttribute("Finisher") then continue end
+        local now = os.clock()
+        local cd = GameConfig and GameConfig:GetAttribute(w == "Katana" and "Katana_Swing_CD" or "Greatsword_Swing_CD")
+        if now - lastHitAt < (type(cd) == "number" and cd or 0.5) + 0.02 then continue end
+        if now - lastDefenseAt < 0.45 then continue end -- never swing over my own parry / dodge
+
+        -- nearest enemy in range
+        local best, bestD
+        for _, ent in ipairs(allCharacters()) do
+            local hum = ent:FindFirstChildOfClass("Humanoid")
+            local hrp = ent:FindFirstChild("HumanoidRootPart")
+            if hum and hum.Health > 0 and hrp and not isTeammate(ent) then
+                local fight, ef = myFight(), ent:GetAttribute("Incombat")
+                if not (fight and ef and ef ~= fight) and not (Players:GetPlayerFromCharacter(ent) and ef == nil) then
+                    local rel = hrp.Position - root.Position
+                    local d = Vector3.new(rel.X, 0, rel.Z).Magnitude
+                    if d <= Settings.HitRange and math.abs(rel.Y) <= 12 and (not bestD or d < bestD) then
+                        best, bestD = ent, d
+                    end
+                end
+            end
+        end
+        if best then
+            if isDefending(best) then
+                skip("auto hit: target parrying/dodging")
+            else
+                local name = (w == "Katana") and "KatanaHit" or "GreatswordHit"
+                lastHitAt = now
+                task.spawn(function()
+                    sendAction(name, AttackCallbacks[name], Enum.UserInputState.Begin)
+                    task.wait(0.03)
+                    sendAction(name, AttackCallbacks[name], Enum.UserInputState.End)
+                end)
+            end
+        end
+    end
+end)
+
+-- ================================================================
+-- HOOKS
+-- ================================================================
+local hooked = {}
+local function hookCharacter(character)
+    if not character or hooked[character] then return end
+    hooked[character] = true
+    local isMe = (Players:GetPlayerFromCharacter(character) == LocalPlayer)
+
+    local hum = character:WaitForChild("Humanoid", 5)
+    if not hum then return end
+
+    if isMe then
+        local lastHealth = hum.Health
+        hum.HealthChanged:Connect(function(h)
+            if h < lastHealth - 0.01 then onDamaged(lastHealth - h) end
+            lastHealth = h
+        end)
+    end
+
+    local animator = hum:WaitForChild("Animator", 5)
+    if animator then
+        animator.AnimationPlayed:Connect(function(track)
+            if not track.Animation then return end
+            if isMe then onMyAnim(track) return end
+            local aname = track.Animation.Name
+            local aid = track.Animation.AnimationId
+            -- one record per animation, ground or air (a jumping attacker must not split / reset the timing)
+            local key = (aid ~= nil and aid ~= "") and aid or aname
+            local cls, assetName = assetClass(aid)
+            local label = (assetName or aname) .. "#" .. (string.match(key, "(%d+)$") or "?")
+
+            local seen = animSeen[label]
+            if not seen then seen = { n = 0, m = "" }; animSeen[label] = seen end
+            seen.n = seen.n + 1
+
+            -- enemy parry / dodge animation started: Auto Hit must not swing into it
+            if cls == "defense" then defUntil[character] = os.clock() + 0.5 end
+
+            -- idle / dash / unsheathe / parry etc. are never attacks
+            if cls == "other" or cls == "defense" then seen.m = "-" return end
+
+            local rec = timing[key]
+            if cls == "attack" then
+                if not rec then
+                    rec = { n = 0, pbias = 0, dbias = 0, attack = true, hit = Settings.DefaultHit, src = "default" }
+                    timing[key] = rec
+                    log("new attack animation: " .. label .. " (assumed hit " .. string.format("%.0f", Settings.DefaultHit * 1000) .. "ms until measured)")
+                elseif rec.attack ~= true then
+                    rec.attack = true
+                end
+            elseif rec and rec.attack == false then
+                return
+            end
+
+            -- pre-read the hit time from the animation itself (exact on the first swing)
+            if cls == "attack" and not (rec and rec.src and string.sub(rec.src, 1, 6) == "marker") then
+                for _, mk in ipairs(MARKERS) do
+                    local ok, tm = pcall(function() return track:GetTimeOfKeyframe(mk) end)
+                    if ok and type(tm) == "number" and tm > 0 then
+                        rec = timing[key] or { n = 0, pbias = 0, dbias = 0 }
+                        timing[key] = rec
+                        rec.hit = tm / math.max(track.Speed, 0.05)
+                        rec.attack = true
+                        rec.src = "marker:kf-" .. mk
+                        markDirty()
+                        log(string.format("%s hit time %.0fms (read from animation)", label, rec.hit * 1000))
+                        break
+                    end
+                end
+            end
+
+            local known = rec ~= nil and rec.attack == true
+            local guess = (not known) and Settings.SmartDetect and isAttackTrack(track)
+            seen.m = known and "*" or (guess and "~" or "")
+
+            local startT = os.clock()
+            noteSeen(label)
+            if known or guess then
+                lastAnimAt[character] = startT
+                if not (Settings.TeamCheck and isTeammate(character)) then
+                    noteAttack(character, key, label)
+                end
+            end
+
+            -- watch for the hit marker: it identifies real attacks and tells us exactly when they land
+            if not (rec and rec.src and string.sub(rec.src, 1, 6) == "marker") then
+                local fired = false
+                for _, mk in ipairs(MARKERS) do
+                    pcall(function()
+                        track:GetMarkerReachedSignal(mk):Connect(function()
+                            local dt = os.clock() - startT
+                            if dt > 2.5 then return end
+                            fired = true
+                            local r = timing[key]
+                            if not r then r = { n = 0, pbias = 0, dbias = 0 }; timing[key] = r end
+                            r.hit = dt
+                            r.attack = true
+                            r.src = "marker:" .. mk
+                            markDirty()
+                            log(string.format("classified %s as ATTACK, hits at %.0fms (marker '%s')", label, dt * 1000, mk))
+                        end)
+                    end)
+                end
+                -- played to the end with no hit marker twice in a row -> not an attack
+                track.Stopped:Connect(function()
+                    if fired then return end
+                    local r = timing[key]
+                    if r and r.attack == true then return end
+                    local need = math.max(0.3, (track.Length or 0) * 0.9)
+                    if os.clock() - startT < need then return end
+                    if not r then r = { n = 0, pbias = 0, dbias = 0 }; timing[key] = r end
+                    r.noMarker = (r.noMarker or 0) + 1
+                    if r.noMarker >= 2 and r.attack == nil then
+                        r.attack = false
+                        markDirty()
+                    end
+                end)
+            end
+
+            if known or guess then
+                triggerDefense(character, "Anim: " .. label, key, track, startT)
+            end
+        end)
+    end
+
+    local function watchTool(tool)
+        if not tool:IsA("Tool") or isMe then return end
+        local handle = tool:WaitForChild("Handle", 2)
+        if not handle then return end
+        handle.ChildAdded:Connect(function(child)
+            if child:IsA("Sound") then
+                local n = string.lower(child.Name)
+                if string.find(n, "swing", 1, true) or string.find(n, "slash", 1, true) then
+                    -- fallback only: skip if an attack animation was already handled
+                    if os.clock() - (lastAnimAt[character] or 0) > 0.8 then
+                        triggerDefense(character, "Sound: " .. child.Name, nil, nil, nil)
+                    end
+                end
+            end
+        end)
+    end
+
+    for _, c in ipairs(character:GetChildren()) do
+        if c:IsA("Tool") then task.spawn(watchTool, c) end
+    end
+    character.ChildAdded:Connect(function(c)
+        if c:IsA("Tool") then task.spawn(watchTool, c) end
+    end)
+end
+
+local function hookAsync(c) task.spawn(hookCharacter, c) end
+
+for _, p in ipairs(Players:GetPlayers()) do
+    if p.Character then hookAsync(p.Character) end
+    p.CharacterAdded:Connect(hookAsync)
+end
+Players.PlayerAdded:Connect(function(p)
+    p.CharacterAdded:Connect(hookAsync)
+end)
+
+task.spawn(function()
+    local bots = workspace:WaitForChild("AIBots", 10)
+    if bots then
+        for _, m in ipairs(bots:GetChildren()) do
+            if m:IsA("Model") then hookAsync(m) end
+        end
+        bots.ChildAdded:Connect(function(m)
+            if m:IsA("Model") then hookAsync(m) end
+        end)
+    end
+end)
+
+-- ================================================================
+-- REPORT (for the Debug tab)
+-- ================================================================
+local function buildReport()
+    local char = LocalPlayer.Character
+    local function attr(n) return tostring(char and char:GetAttribute(n)) end
+    local function sortedKeys(t)
+        local out = {}
+        for k in pairs(t) do out[#out + 1] = k end
+        table.sort(out)
+        return out
+    end
+    local skipParts = {}
+    for _, k in ipairs(sortedKeys(Stats.skipped)) do skipParts[#skipParts + 1] = k .. "=" .. Stats.skipped[k] end
+
+    local remotes = {}
+    local rf = ReplicatedStorage:FindFirstChild("Remotes")
+    if rf then
+        for _, r in ipairs(rf:GetChildren()) do remotes[#remotes + 1] = r.Name end
+    end
+
+    local casNames = {}
+    local okInfo, info = pcall(function() return CAS:GetAllBoundActionInfo() end)
+    if okInfo and type(info) == "table" then
+        for _, k in ipairs(sortedKeys(info)) do
+            local it = info[k].inputTypes and info[k].inputTypes[1]
+            casNames[#casNames + 1] = k .. (it and ("(" .. tostring(it):gsub("Enum%.", "") .. ")") or "")
+        end
+    end
+
+    local learned = {}
+    local nonAttack = 0
+    for k, v in pairs(timing) do
+        if v.attack == false then nonAttack = nonAttack + 1 end
+        if v.hit then learned[#learned + 1] = { k, v } end
+    end
+    table.sort(learned, function(a, b) return (a[2].n or 0) > (b[2].n or 0) end)
+    local learnedStr = {}
+    for i = 1, math.min(15, #learned) do
+        local k, v = learned[i][1], learned[i][2]
+        learnedStr[#learnedStr + 1] = string.format("%s=%.0fms[%s p%+.0f d%+.0f n%d]",
+            tostring(string.match(k, "(%d+)$") or k), v.hit * 1000,
+            tostring(v.src), (v.pbias or 0) * 1000, (v.dbias or 0) * 1000, v.n or 0)
+    end
+
+    local animList = {}
+    for k, v in pairs(animSeen) do animList[#animList + 1] = { k, v } end
+    table.sort(animList, function(a, b) return a[2].n > b[2].n end)
+    local animStr = {}
+    for i = 1, math.min(25, #animList) do
+        animStr[#animStr + 1] = (animList[i][2].m or "") .. animList[i][1] .. "x" .. animList[i][2].n
+    end
+
+    local function tagStr(t)
+        local o = {}
+        for k, v in pairs(t) do o[#o + 1] = k .. "=" .. v end
+        table.sort(o)
+        return #o > 0 and table.concat(o, ",") or "-"
+    end
+    local teamParts = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            teamParts[#teamParts + 1] = string.format("%s(team=%s plr:%s char:%s mate=%s)", p.Name,
+                tostring(p.Team and p.Team.Name), tagStr(teamTags(p)), tagStr(teamTags(p.Character)),
+                tostring(p.Character and isTeammate(p.Character) or false))
+        end
+    end
+
+    local lines = {
+        "=== Auto-Defend v17 report ===",
+        "mobile=" .. tostring(isMobile) .. " weapon=" .. tostring((getWeapon())) .. " ping=" .. string.format("%.0fms", pingSec() * 1000),
+        string.format("AutoParry=%s AutoDodge=%s AutoHit=%s TeamCheck=%s AntiBait=%s Detect=%.0f ParryReach=%.0f DodgeReach=%.0f Vert=%.0f Look=%.0fms Smart=%s Learn=%s PingComp=%s", tostring(Settings.AutoParry), tostring(Settings.AutoDodge), tostring(Settings.AutoHit), tostring(Settings.TeamCheck), tostring(Settings.AntiBait), Settings.Range, Settings.ParryReach, Settings.DodgeReach, Settings.VertRange, Settings.Lookahead * 1000, tostring(Settings.SmartDetect), tostring(Settings.Learn), tostring(Settings.PingComp)),
+        string.format("instant=%s bypassCD=%s pulseGap=%.0fms", tostring(Settings.InstantMode), tostring(Settings.BypassCD), Settings.PulseGap * 1000),
+        "team: me(team=" .. tostring(LocalPlayer.Team and LocalPlayer.Team.Name) .. " plr:" .. tagStr(teamTags(LocalPlayer)) .. " char:" .. tagStr(teamTags(LocalPlayer.Character)) .. ") | others: " .. (#teamParts > 0 and table.concat(teamParts, "; ") or "none"),
+        string.format("parry: delay=%.0f lead=%.0f hold=%.0f | dodge: delay=%.0f lead=%.0f", Settings.ParryDelay * 1000, Settings.ParryLead * 1000, Settings.ParryHold * 1000, Settings.DodgeDelay * 1000, Settings.DodgeLead * 1000),
+        "callbacks: dash=" .. tostring(DashCallback ~= nil) .. " parry=" .. tostring(ParryCallback ~= nil) .. " katanaHit=" .. tostring(AttackCallbacks.KatanaHit ~= nil) .. " greatswordHit=" .. tostring(AttackCallbacks.GreatswordHit ~= nil) .. " feedbackHooked=" .. tostring(feedbackHooked),
+        "modules: CAU=" .. tostring(CAU ~= nil) .. " SpawnG=" .. tostring(SpawnG ~= nil) .. " AnimH=" .. tostring(AnimH ~= nil) .. " | no key/mouse simulation",
+        "attrs: Incombat=" .. attr("Incombat") .. " Stunned=" .. attr("Stunned") .. " ParryCD=" .. attr("ParryCD"),
+        string.format("stats: triggers=%d parries=%d accepted=%d noCD=%d dodges=%d cancelled=%d baited=%d", Stats.triggers, Stats.parries, Stats.accepted, Stats.noCD, Stats.dodges, Stats.cancelled, Stats.baited),
+        string.format("hits taken=%d | late=%d early=%d insideWindow=%d noDefense=%d", Stats.hits, Stats.hitLate, Stats.hitEarly, Stats.hitInside, Stats.hitNoDef),
+        string.format("dodge: accepted=%d ignoredByGame=%d SUCCESS=%d | parry SUCCESS=%d", Stats.dodgeAccepted, Stats.dodgeIgnored, Stats.dodgeSuccess, Stats.parrySuccess),
+        "config: Katana_Dodge_CD=" .. tostring(GameConfig and GameConfig:GetAttribute("Katana_Dodge_CD")) .. " Katana_Swing_CD=" .. tostring(GameConfig and GameConfig:GetAttribute("Katana_Swing_CD")) .. " Greatsword_Swing_CD=" .. tostring(GameConfig and GameConfig:GetAttribute("Greatsword_Swing_CD")) .. " Greatsword_Parry_Time=" .. tostring(GameConfig and GameConfig:GetAttribute("Greatsword_Parry_Time")) .. " Greatsword_Parry_CD=" .. tostring(GameConfig and GameConfig:GetAttribute("Greatsword_Parry_CD")),
+        "animation assets: " .. (#assetNames > 0 and table.concat(assetNames, ", ") or "none found"),
+        "skipped: " .. (#skipParts > 0 and table.concat(skipParts, ", ") or "none"),
+        "learned attacks: " .. (#learnedStr > 0 and table.concat(learnedStr, "; ") or "none yet") .. " | classified non-attack: " .. nonAttack,
+        "enemy anims (*=attack ~=guess -=ignored): " .. (#animStr > 0 and table.concat(animStr, ", ") or "none"),
+        "CAS actions: " .. (#casNames > 0 and table.concat(casNames, ", ") or "none"),
+        "seen BindAction: " .. (function() local k = sortedKeys(seenActions) return #k > 0 and table.concat(k, ", ") or "none" end)(),
+        "Remotes: " .. (#remotes > 0 and table.concat(remotes, ", ") or "none"),
+        "--- last log ---",
+    }
+    for i = math.max(1, #logBuf - 39), #logBuf do
+        lines[#lines + 1] = logBuf[i]
+    end
+    return table.concat(lines, "\n")
+end
+
+-- ================================================================
+-- GUI
+-- ================================================================
+-- (built inside a function so it has its own local-variable budget, and any error is shown on screen)
+local function buildGui()
+local RunService = game:GetService("RunService")
+local TITLE_TEXT = "Versus | By FrostRblx"
+
+-- black & white theme
+local C = {
+    bg = Color3.fromRGB(12, 12, 12), panel = Color3.fromRGB(22, 22, 22), panel2 = Color3.fromRGB(34, 34, 34),
+    text = Color3.fromRGB(240, 240, 240), dim = Color3.fromRGB(138, 138, 138), off = Color3.fromRGB(58, 58, 58),
+    gray = Color3.fromRGB(165, 165, 165), white = Color3.new(1, 1, 1), black = Color3.new(0, 0, 0),
+}
+
+-- sizes that adapt to the device (bigger touch targets on mobile)
+local ROW = isMobile and 38 or 32
+local TXT = isMobile and 13 or 12
+local SW_W, SW_H = isMobile and 50 or 42, isMobile and 26 or 20
+local KN = SW_H - 6
+local BTN = isMobile and 30 or 24
+
+local function mk(c, p, parent)
+    local o = Instance.new(c)
+    for k, v in pairs(p) do o[k] = v end
+    if parent then o.Parent = parent end
+    return o
+end
+
+local function tw(obj, t, props, style, dir)
+    local tween = TweenService:Create(obj, TweenInfo.new(t, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out), props)
+    tween:Play()
+    return tween
+end
+
+local function corner(o, r) return mk("UICorner", { CornerRadius = UDim.new(0, r) }, o) end
+local function round(o) return mk("UICorner", { CornerRadius = UDim.new(1, 0) }, o) end
+local function grad(o, c1, c2, rot) return mk("UIGradient", { Color = ColorSequence.new(c1, c2), Rotation = rot or 0 }, o) end
+
+for _, n in ipairs({ "KatanaAD", "VersusAD" }) do
+    local o = PlayerGui:FindFirstChild(n)
+    if o then o:Destroy() end
+end
+
+local gui = mk("ScreenGui", {
+    Name = "VersusAD", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 9999,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, PlayerGui)
+
+local conns = {}
+local function track(c) conns[#conns + 1] = c return c end
+
+-- ---------------- range ESP (parry / dodge reach on the floor) ----------------
+local oldEsp = (workspace.CurrentCamera or workspace):FindFirstChild("VersusESP")
+if oldEsp then oldEsp:Destroy() end
+local espFolder = mk("Folder", { Name = "VersusESP" }, workspace.CurrentCamera or workspace)
+local function newDisc(color, tr)
+    return mk("CylinderHandleAdornment", {
+        Height = 0.1, Radius = 10, Color3 = color, Transparency = tr, AlwaysOnTop = false, ZIndex = 1,
+        CFrame = CFrame.new(0, -2.88, 0) * CFrame.Angles(math.pi / 2, 0, 0), Visible = false,
+    }, espFolder)
+end
+local reachFill = newDisc(C.white, 0.9)
+local reachRing = newDisc(C.white, 0.25)
+local detectRing = newDisc(C.gray, 0.6)
+local function setRing(a, r, thick)
+    a.Radius = r
+    pcall(function() a.InnerRadius = math.max(0, r - thick) end)
+end
+
+-- ---------------- player outline ESP ----------------
+local hlPool = setmetatable({}, { __mode = "k" })
+local ENEMY_C, TEAM_C = Color3.fromRGB(255, 45, 45), Color3.fromRGB(70, 255, 110)
+local function getHL(model)
+    local h = hlPool[model]
+    if h and h.Parent then return h end
+    h = mk("Highlight", {
+        Adornee = model, FillTransparency = 1, OutlineTransparency = 0,
+        DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, Enabled = false,
+    }, espFolder)
+    hlPool[model] = h
+    return h
+end
+
+task.spawn(function()
+    while gui.Parent do
+        task.wait(0.1)
+        local root = myRoot()
+        local seen = {}
+        if Settings.PlayerESP and root then
+            for _, ent in ipairs(allCharacters()) do
+                local hrp = ent:FindFirstChild("HumanoidRootPart")
+                local hum = ent:FindFirstChildOfClass("Humanoid")
+                if hrp and hum and hum.Health > 0 and (hrp.Position - root.Position).Magnitude <= Settings.ESPRange then
+                    local h = getHL(ent)
+                    h.OutlineColor = isTeammate(ent) and TEAM_C or ENEMY_C
+                    h.Enabled = true
+                    seen[ent] = true
+                end
+            end
+        end
+        for model, h in pairs(hlPool) do
+            if not seen[model] then
+                if h.Parent and model.Parent then h.Enabled = false else h:Destroy(); hlPool[model] = nil end
+            end
+        end
+    end
+end)
+
+gui.Destroying:Connect(function()
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    pcall(function() espFolder:Destroy() end)
+end)
+
+track(RunService.Heartbeat:Connect(function()
+    local root = myRoot()
+    local w = getWeapon()
+    local active = (w == "Greatsword" and Settings.AutoParry) or (w == "Katana" and Settings.AutoDodge)
+    local on = Settings.ESP and root ~= nil
+    local showReach = on and active
+    local reach = (w == "Katana") and Settings.DodgeReach or Settings.ParryReach
+    if root and reachFill.Adornee ~= root then
+        reachFill.Adornee = root; reachRing.Adornee = root; detectRing.Adornee = root
+    end
+    reachFill.Visible = showReach
+    reachRing.Visible = showReach
+    detectRing.Visible = on and active and Settings.ESPDetect
+    if showReach and reachFill.Radius ~= reach then
+        reachFill.Radius = reach
+        setRing(reachRing, reach, 0.4)
+    end
+    if detectRing.Visible and detectRing.Radius ~= Settings.Range then
+        setRing(detectRing, Settings.Range, 0.25)
+    end
+end))
+
+-- ---------------- layout helpers ----------------
+local function viewport()
+    local cam = workspace.CurrentCamera
+    return cam and cam.ViewportSize or Vector2.new(800, 600)
+end
+local function calcSize()
+    local vp = viewport()
+    return math.clamp(vp.X * 0.92, 280, 350), math.clamp(vp.Y * 0.82, 260, 470)
+end
+local function clampPos(x, y, w, h)
+    local vp = viewport()
+    return UDim2.new(0, math.clamp(x, 0, math.max(0, vp.X - w)), 0, math.clamp(y, 0, math.max(0, vp.Y - h)))
+end
+
+local isOpen = true
+local introDone = false
+
+-- ---------------- main window ----------------
+local W0, H0 = calcSize()
+local main = mk("Frame", {
+    Size = UDim2.new(0, W0, 0, 0), Position = clampPos(20, 60, W0, H0),
+    BackgroundColor3 = C.white, BorderSizePixel = 0, Active = true, ClipsDescendants = true, Visible = false,
+}, gui)
+corner(main, 12)
+grad(main, Color3.fromRGB(20, 20, 20), Color3.fromRGB(7, 7, 7), 90)
+
+local mainStroke = mk("UIStroke", { Color = C.white, Thickness = 1.5, Transparency = 0.15 }, main)
+local strokeGrad = mk("UIGradient", {
+    Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, C.white), ColorSequenceKeypoint.new(0.5, Color3.fromRGB(70, 70, 70)),
+        ColorSequenceKeypoint.new(1, C.white),
+    }),
+}, mainStroke)
+
+-- drifting particles behind the content
+local function particle(size)
+    local p = mk("Frame", {
+        Size = UDim2.new(0, size, 0, size), Position = UDim2.new(0.5, 0, 1, 10), BackgroundColor3 = C.white,
+        BackgroundTransparency = 0.9, BorderSizePixel = 0,
+    }, main)
+    round(p)
+    task.spawn(function()
+        task.wait(math.random() * 4)
+        while gui.Parent do
+            local x = math.random()
+            local dur = 5 + math.random() * 5
+            p.Position = UDim2.new(x, 0, 1, 10)
+            p.BackgroundTransparency = 0.92
+            tw(p, dur, { Position = UDim2.new(math.clamp(x + (math.random() - 0.5) * 0.25, 0, 1), 0, 0, -10), BackgroundTransparency = 0.55 }, Enum.EasingStyle.Linear)
+            task.wait(dur)
+        end
+    end)
+end
+for i = 1, 9 do particle(2 + (i % 3)) end
+
+-- slow scan line behind the content
+local scanLine = mk("Frame", {
+    Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 0, 0), BackgroundColor3 = C.white,
+    BackgroundTransparency = 0.93, BorderSizePixel = 0,
+}, main)
+task.spawn(function()
+    while gui.Parent do
+        scanLine.Position = UDim2.new(0, 0, 0, 0)
+        tw(scanLine, 4.5, { Position = UDim2.new(0, 0, 1, 0) }, Enum.EasingStyle.Linear)
+        task.wait(5.5)
+    end
+end)
+
+-- ---------------- title bar ----------------
+local title = mk("Frame", {
+    Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = C.white, BorderSizePixel = 0,
+    ClipsDescendants = true, Active = true,
+}, main)
+grad(title, Color3.fromRGB(38, 38, 38), Color3.fromRGB(16, 16, 16), 0)
+corner(title, 12)
+
+local shine = mk("Frame", {
+    Size = UDim2.new(0, 36, 1.8, 0), Position = UDim2.new(-0.3, 0, -0.4, 0), Rotation = 20,
+    BackgroundColor3 = C.white, BackgroundTransparency = 0.88, BorderSizePixel = 0,
+}, title)
+
+-- ---- logo: the store link is a DECAL, so we read the real image id out of it ----
+local LOGO_ASSET = 71326541180468
+local logoImage = nil -- resolved image string, shared with the bubble
+
+local badge = mk("ImageLabel", {
+    Size = UDim2.new(0, 28, 0, 28), Position = UDim2.new(0, 7, 0.5, -14),
+    BackgroundTransparency = 1, BorderSizePixel = 0, Image = "", ScaleType = Enum.ScaleType.Fit,
+}, title)
+local badgeFallback = mk("TextLabel", {
+    Size = UDim2.new(0, 26, 0, 26), Position = UDim2.new(0, 8, 0.5, -13), BackgroundColor3 = C.white,
+    Text = "V", TextColor3 = C.black, Font = Enum.Font.GothamBlack, TextSize = 15, BorderSizePixel = 0, Visible = false,
+}, title)
+corner(badgeFallback, 8)
+
+task.spawn(function()
+    local cands = {}
+    local function fromObject(obj)
+        if not obj then return end
+        local dec = obj:IsA("Decal") and obj or obj:FindFirstChildWhichIsA("Decal", true)
+        if dec and dec.Texture and dec.Texture ~= "" then cands[#cands + 1] = dec.Texture end
+        local img = obj:IsA("ImageLabel") and obj or obj:FindFirstChildWhichIsA("ImageLabel", true)
+        if img and img.Image and img.Image ~= "" then cands[#cands + 1] = img.Image end
+    end
+    pcall(function()
+        local objs = game:GetObjects("rbxassetid://" .. LOGO_ASSET)
+        fromObject(objs and objs[1])
+        if objs and objs[1] then objs[1]:Destroy() end
+    end)
+    pcall(function()
+        local m = game:GetService("InsertService"):LoadAsset(LOGO_ASSET)
+        fromObject(m)
+        m:Destroy()
+    end)
+    cands[#cands + 1] = "rbxthumb://type=Asset&id=" .. LOGO_ASSET .. "&w=150&h=150"
+    cands[#cands + 1] = "rbxassetid://" .. LOGO_ASSET
+
+    for _, id in ipairs(cands) do
+        badge.Image = id
+        local t0 = os.clock()
+        repeat task.wait(0.1) until badge.IsLoaded or os.clock() - t0 > 3 or not gui.Parent
+        if badge.IsLoaded then
+            logoImage = id
+            log("logo loaded: " .. id)
+            return
+        end
+    end
+    badge.Image = ""
+    badgeFallback.Visible = true
+    log("logo failed to load (tried " .. #cands .. " ids) - paste the decal's IMAGE id into LOGO_ASSET")
+end)
+
+local titleLbl = mk("TextLabel", {
+    Size = UDim2.new(1, -(42 + BTN * 2 + 22), 1, 0), Position = UDim2.new(0, 42, 0, 0),
+    BackgroundTransparency = 1, Text = TITLE_TEXT, TextColor3 = C.white, Font = Enum.Font.GothamBlack,
+    TextSize = isMobile and 12 or 13, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+}, title)
+local titleGrad = grad(titleLbl, C.white, Color3.fromRGB(120, 120, 120), 0)
+
+local function titleBtn(text, xoff)
+    local b = mk("TextButton", {
+        Size = UDim2.new(0, BTN, 0, BTN), Position = UDim2.new(1, xoff, 0.5, -BTN / 2),
+        BackgroundColor3 = C.panel2, Text = text, TextColor3 = C.text, Font = Enum.Font.GothamBold,
+        TextSize = 14, BorderSizePixel = 0, AutoButtonColor = false,
+    }, title)
+    corner(b, 7)
+    b.MouseEnter:Connect(function() tw(b, 0.15, { BackgroundColor3 = C.white, TextColor3 = C.black }) end)
+    b.MouseLeave:Connect(function() tw(b, 0.15, { BackgroundColor3 = C.panel2, TextColor3 = C.text }) end)
+    return b
+end
+local hideBtn = titleBtn("-", -(BTN * 2 + 14))
+local closeBtn = titleBtn("X", -(BTN + 8))
+
+-- ---------------- effects: ripple + toast ----------------
+local function ripple(btn, x, color)
+    local rel = math.clamp(x - btn.AbsolutePosition.X, 0, btn.AbsoluteSize.X)
+    local r = mk("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, rel, 0.5, 0), Size = UDim2.new(0, 0, 0, 0),
+        BackgroundColor3 = color or C.white, BackgroundTransparency = 0.8, BorderSizePixel = 0,
+    }, btn)
+    round(r)
+    local s = btn.AbsoluteSize.X * 1.6
+    tw(r, 0.5, { Size = UDim2.new(0, s, 0, s), BackgroundTransparency = 1 })
+    task.delay(0.55, function() r:Destroy() end)
+end
+
+local toastFrame = mk("Frame", {
+    Size = UDim2.new(0, 210, 0, 32), AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, 50),
+    BackgroundColor3 = C.black, BorderSizePixel = 0, ZIndex = 50,
+}, gui)
+round(toastFrame)
+mk("UIStroke", { Color = C.white, Thickness = 1.5, Transparency = 0.2 }, toastFrame)
+local toastDot = mk("Frame", {
+    Size = UDim2.new(0, 8, 0, 8), Position = UDim2.new(0, 14, 0.5, -4), BackgroundColor3 = C.white, BorderSizePixel = 0, ZIndex = 51,
+}, toastFrame)
+round(toastDot)
+local toastLbl = mk("TextLabel", {
+    Size = UDim2.new(1, -34, 1, 0), Position = UDim2.new(0, 30, 0, 0), BackgroundTransparency = 1, Text = "",
+    TextColor3 = C.text, Font = Enum.Font.GothamMedium, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 51,
+}, toastFrame)
+local toastToken = 0
+local function toast(text, bright)
+    toastToken = toastToken + 1
+    local my = toastToken
+    toastLbl.Text = text
+    toastDot.BackgroundColor3 = bright and C.white or C.gray
+    tw(toastFrame, 0.35, { Position = UDim2.new(0.5, 0, 1, -22) }, Enum.EasingStyle.Back)
+    task.delay(1.7, function()
+        if my == toastToken then tw(toastFrame, 0.3, { Position = UDim2.new(0.5, 0, 1, 50) }) end
+    end)
+end
+
+-- drag handle that works with mouse and touch (onTap fires if it was a tap, not a drag)
+local function makeDraggable(handle, target, onTap)
+    local dragging, moved, startInput, dragStart, startPos = false, 0, nil, nil, nil
+    handle.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            moved = 0
+            startInput = i
+            dragStart = i.Position
+            startPos = target.Position
+        end
+    end)
+    track(UserInputService.InputChanged:Connect(function(i)
+        if not dragging then return end
+        if i == startInput or i.UserInputType == Enum.UserInputType.MouseMovement then
+            local d = i.Position - dragStart
+            moved = math.max(moved, d.Magnitude)
+            local sz = target.AbsoluteSize
+            target.Position = clampPos(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y, sz.X, sz.Y)
+        end
+    end))
+    track(UserInputService.InputEnded:Connect(function(i)
+        if dragging and (i == startInput or i.UserInputType == Enum.UserInputType.MouseButton1) then
+            dragging = false
+            if onTap and moved < 6 then onTap() end
+        end
+    end))
+end
+
+-- ---------------- status pills ----------------
+local statusBar = mk("Frame", {
+    Size = UDim2.new(1, -16, 0, 22), Position = UDim2.new(0, 8, 0, 46), BackgroundTransparency = 1,
+}, main)
+mk("UIListLayout", {
+    FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6),
+    VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder,
+}, statusBar)
+
+local function makePill(text, order, w)
+    local p = mk("Frame", {
+        Size = UDim2.new(0, w, 1, 0), BackgroundColor3 = C.panel, BorderSizePixel = 0, LayoutOrder = order,
+    }, statusBar)
+    round(p)
+    mk("UIStroke", { Color = C.white, Thickness = 1, Transparency = 0.85 }, p)
+    local dot = mk("Frame", {
+        Size = UDim2.new(0, 8, 0, 8), Position = UDim2.new(0, 8, 0.5, -4), BackgroundColor3 = C.off, BorderSizePixel = 0,
+    }, p)
+    round(dot)
+    TweenService:Create(dot, TweenInfo.new(0.9, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { BackgroundTransparency = 0.7 }):Play()
+    local lbl = mk("TextLabel", {
+        Size = UDim2.new(1, -22, 1, 0), Position = UDim2.new(0, 20, 0, 0), BackgroundTransparency = 1, Text = text,
+        TextColor3 = C.dim, Font = Enum.Font.GothamMedium, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Left,
+    }, p)
+    return dot, lbl
+end
+local parryDot, parryLbl = makePill("Parry --", 1, 80)
+local dodgeDot, dodgeLbl = makePill("Dodge --", 2, 80)
+local pingDot, pingLbl = makePill("-- ms", 3, 80)
+
+local function refreshCbStatus()
+    local p = ParryCallback ~= nil or actionBound("GreatswordParry") ~= nil
+    parryDot.BackgroundColor3 = p and C.white or C.off
+    parryLbl.Text = p and "Parry OK" or "Parry --"
+    parryLbl.TextColor3 = p and C.text or C.dim
+
+    local d = DashCallback ~= nil or actionBound("KatanaDodge") ~= nil
+    dodgeDot.BackgroundColor3 = d and C.white or C.off
+    dodgeLbl.Text = d and "Dodge OK" or "Dodge --"
+    dodgeLbl.TextColor3 = d and C.text or C.dim
+
+    local ms = pingSec() * 1000
+    pingLbl.Text = string.format("%.0f ms", ms)
+    pingDot.BackgroundColor3 = ms < 90 and C.white or (ms < 200 and C.gray or C.off)
+end
+refreshCbStatus()
+
+-- ---------------- tabs + pages ----------------
+local tabBar = mk("Frame", {
+    Size = UDim2.new(1, -16, 0, 30), Position = UDim2.new(0, 8, 0, 72), BackgroundTransparency = 1,
+}, main)
+local indicator = mk("Frame", {
+    Size = UDim2.new(0.5, -8, 0, 3), Position = UDim2.new(0, 4, 1, -3), BackgroundColor3 = C.white, BorderSizePixel = 0,
+}, tabBar)
+corner(indicator, 2)
+
+local pageArea = mk("Frame", {
+    Size = UDim2.new(1, -16, 1, -112), Position = UDim2.new(0, 8, 0, 106), BackgroundTransparency = 1, ClipsDescendants = true,
+}, main)
+
+local function makePage()
+    local sf = mk("ScrollingFrame", {
+        Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0,
+        ScrollBarThickness = isMobile and 4 or 3, ScrollBarImageColor3 = C.gray,
+        CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollingDirection = Enum.ScrollingDirection.Y, Visible = false,
+    }, pageArea)
+    mk("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, sf)
+    mk("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 10), PaddingRight = UDim.new(0, 7) }, sf)
+    return sf
+end
+
+local tabList = {}
+local activeTab = nil
+local refreshInfo
+
+local fadeCover = mk("Frame", {
+    Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Color3.fromRGB(14, 14, 14), BackgroundTransparency = 1,
+    BorderSizePixel = 0, ZIndex = 10, Visible = false,
+}, pageArea)
+local coverToken = 0
+
+local function selectTab(t)
+    if activeTab == t then return end
+    for _, o in ipairs(tabList) do
+        if o ~= t then
+            o.sf.Visible = false
+            tw(o.btn, 0.15, { TextColor3 = C.dim })
+        end
+    end
+    activeTab = t
+    t.sf.Position = UDim2.new(0, 22, 0, 0)
+    t.sf.Visible = true
+    tw(t.sf, 0.32, { Position = UDim2.new(0, 0, 0, 0) }, Enum.EasingStyle.Quint)
+    coverToken = coverToken + 1
+    local my = coverToken
+    fadeCover.BackgroundTransparency = 0
+    fadeCover.Visible = true
+    tw(fadeCover, 0.3, { BackgroundTransparency = 1 })
+    task.delay(0.32, function()
+        if my == coverToken then fadeCover.Visible = false end
+    end)
+    tw(t.btn, 0.15, { TextColor3 = C.text })
+    tw(indicator, 0.3, { Position = UDim2.new(t.x, 4, 1, -3) }, Enum.EasingStyle.Back)
+    if refreshInfo then refreshInfo() end
+    if onLog then onLog() end
+end
+
+local function makeTab(text, x)
+    local sf = makePage()
+    local b = mk("TextButton", {
+        Size = UDim2.new(0.5, 0, 1, -4), Position = UDim2.new(x, 0, 0, 0), BackgroundTransparency = 1,
+        Text = text, TextColor3 = C.dim, Font = Enum.Font.GothamBold, TextSize = TXT, AutoButtonColor = false,
+    }, tabBar)
+    local t = { btn = b, sf = sf, x = x }
+    tabList[#tabList + 1] = t
+    b.MouseButton1Click:Connect(function() selectTab(t) end)
+    return t
+end
+
+local mainTab = makeTab("Main", 0)
+local debugTab = makeTab("Debug", 0.5)
+local pageMain, pageDebug = mainTab.sf, debugTab.sf
+
+-- ---------------- widgets ----------------
+local function makeSection(parent, text, order)
+    local row = mk("Frame", { Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, LayoutOrder = order }, parent)
+    local bar = mk("Frame", {
+        Size = UDim2.new(0, 3, 0, 12), Position = UDim2.new(0, 2, 0.5, -6), BackgroundColor3 = C.white, BorderSizePixel = 0,
+    }, row)
+    corner(bar, 2)
+    mk("TextLabel", {
+        Size = UDim2.new(1, -12, 1, 0), Position = UDim2.new(0, 11, 0, 0), BackgroundTransparency = 1,
+        Text = string.upper(text), TextColor3 = C.dim, Font = Enum.Font.GothamBold, TextSize = 10,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+end
+
+local function makeToggle(parent, label, default, cb, order)
+    local row = mk("TextButton", {
+        Size = UDim2.new(1, 0, 0, ROW), BackgroundColor3 = C.panel, BorderSizePixel = 0, Text = "",
+        AutoButtonColor = false, ClipsDescendants = true, LayoutOrder = order,
+    }, parent)
+    corner(row, 8)
+    local rs = mk("UIStroke", { Color = C.white, Thickness = 1, Transparency = 0.88 }, row)
+    mk("TextLabel", {
+        Size = UDim2.new(1, -(SW_W + 24), 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1,
+        Text = label, TextColor3 = C.text, Font = Enum.Font.GothamMedium, TextSize = TXT,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    local sw = mk("Frame", {
+        Size = UDim2.new(0, SW_W, 0, SW_H), Position = UDim2.new(1, -(SW_W + 10), 0.5, -SW_H / 2),
+        BackgroundColor3 = default and C.white or C.off, BorderSizePixel = 0,
+    }, row)
+    round(sw)
+    local swStroke = mk("UIStroke", { Color = C.white, Thickness = 2, Transparency = default and 0.6 or 1 }, sw)
+    local onPos = UDim2.new(1, -(KN + 3), 0.5, -KN / 2)
+    local offPos = UDim2.new(0, 3, 0.5, -KN / 2)
+    local knob = mk("Frame", {
+        Size = UDim2.new(0, KN, 0, KN), Position = default and onPos or offPos,
+        BackgroundColor3 = default and C.black or C.gray, BorderSizePixel = 0,
+    }, sw)
+    round(knob)
+
+    local state = default
+    row.MouseButton1Down:Connect(function(x) ripple(row, x, C.white) end)
+    row.MouseEnter:Connect(function()
+        tw(row, 0.15, { BackgroundColor3 = C.panel2 })
+        tw(rs, 0.15, { Transparency = 0.55 })
+    end)
+    row.MouseLeave:Connect(function()
+        tw(row, 0.15, { BackgroundColor3 = C.panel })
+        tw(rs, 0.15, { Transparency = 0.88 })
+    end)
+    row.MouseButton1Click:Connect(function()
+        state = not state
+        tw(sw, 0.2, { BackgroundColor3 = state and C.white or C.off })
+        tw(swStroke, 0.2, { Transparency = state and 0.6 or 1 })
+        tw(knob, 0.28, { Position = state and onPos or offPos, BackgroundColor3 = state and C.black or C.gray }, Enum.EasingStyle.Back)
+        cb(state)
+        toast(label .. (state and "  ON" or "  OFF"), state)
+    end)
+end
+
+-- a toggle whose settings appear right under it only while it is ON (returns the container for the settings)
+local function makeGroup(parent, label, order, default, cb)
+    local box = mk("Frame", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+        LayoutOrder = order + 1, Visible = default,
+    }, parent)
+    mk("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, box)
+    mk("UIPadding", { PaddingLeft = UDim.new(0, 10) }, box)
+    makeToggle(parent, label, default, function(v)
+        box.Visible = v
+        cb(v)
+    end, order)
+    return box
+end
+
+local function makeSlider(parent, label, min, max, step, def, fmt, cb, order)
+    local range = max - min
+    local hitH = isMobile and 30 or 22
+    local function scroller()
+        return parent:IsA("ScrollingFrame") and parent or parent:FindFirstAncestorWhichIsA("ScrollingFrame")
+    end
+    local row = mk("Frame", {
+        Size = UDim2.new(1, 0, 0, ROW + (isMobile and 26 or 20)), BackgroundColor3 = C.panel, BorderSizePixel = 0, LayoutOrder = order,
+    }, parent)
+    corner(row, 8)
+    mk("UIStroke", { Color = C.white, Thickness = 1, Transparency = 0.88 }, row)
+    mk("TextLabel", {
+        Size = UDim2.new(1, -100, 0, 18), Position = UDim2.new(0, 12, 0, 6), BackgroundTransparency = 1, Text = label,
+        TextColor3 = C.text, Font = Enum.Font.GothamMedium, TextSize = TXT, TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    local val = mk("TextLabel", {
+        Size = UDim2.new(0, 78, 0, 18), Position = UDim2.new(1, -88, 0, 6), BackgroundColor3 = C.panel2,
+        Text = fmt(def), TextColor3 = C.white, Font = Enum.Font.GothamBold, TextSize = 11, BorderSizePixel = 0,
+    }, row)
+    round(val)
+
+    local hit = mk("Frame", {
+        Size = UDim2.new(1, -24, 0, hitH), Position = UDim2.new(0, 12, 1, -(hitH + 4)), BackgroundTransparency = 1, Active = true,
+    }, row)
+    local rail = mk("Frame", {
+        Size = UDim2.new(1, 0, 0, 6), Position = UDim2.new(0, 0, 0.5, -3), BackgroundColor3 = C.off, BorderSizePixel = 0,
+    }, hit)
+    round(rail)
+    local r0 = (def - min) / range
+    local fill = mk("Frame", { Size = UDim2.new(r0, 0, 1, 0), BackgroundColor3 = C.white, BorderSizePixel = 0 }, rail)
+    round(fill)
+    grad(fill, C.white, Color3.fromRGB(140, 140, 140), 0)
+    local kz = isMobile and 20 or 16
+    local k = mk("Frame", {
+        Size = UDim2.new(0, kz, 0, kz), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(r0, 0, 0.5, 0),
+        BackgroundColor3 = C.white, BorderSizePixel = 0,
+    }, rail)
+    round(k)
+    local kStroke = mk("UIStroke", { Color = C.white, Thickness = 2, Transparency = 0.7 }, k)
+
+    local drag, dragInput = false, nil
+    local function setVal(px)
+        local a, s = rail.AbsolutePosition, rail.AbsoluteSize.X
+        if s <= 0 then return end
+        local r = math.clamp((px - a.X) / s, 0, 1)
+        local v = math.clamp(math.floor((min + r * range) / step + 0.5) * step, min, max)
+        local rr = (v - min) / range
+        fill.Size = UDim2.new(rr, 0, 1, 0)
+        k.Position = UDim2.new(rr, 0, 0.5, 0)
+        val.Text = fmt(v)
+        cb(v)
+    end
+    hit.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            drag = true
+            dragInput = i
+            local sc = scroller()
+            if sc then sc.ScrollingEnabled = false end
+            tw(k, 0.12, { Size = UDim2.new(0, kz + 6, 0, kz + 6) })
+            tw(kStroke, 0.12, { Transparency = 0.2 })
+            setVal(i.Position.X)
+        end
+    end)
+    track(UserInputService.InputChanged:Connect(function(i)
+        if drag and (i == dragInput or i.UserInputType == Enum.UserInputType.MouseMovement) then
+            setVal(i.Position.X)
+        end
+    end))
+    track(UserInputService.InputEnded:Connect(function(i)
+        if drag and (i == dragInput or i.UserInputType == Enum.UserInputType.MouseButton1) then
+            drag = false
+            local sc = scroller()
+            if sc then sc.ScrollingEnabled = true end
+            tw(k, 0.15, { Size = UDim2.new(0, kz, 0, kz) })
+            tw(kStroke, 0.15, { Transparency = 0.7 })
+        end
+    end))
+end
+
+-- one or two buttons in a row (leave bText nil for a single full-width button)
+local function makeButtonRow(parent, aText, aCb, bText, bCb, order)
+    local row = mk("Frame", { Size = UDim2.new(1, 0, 0, ROW), BackgroundTransparency = 1, LayoutOrder = order }, parent)
+    local function btn(text, pos, size, cbk)
+        local b = mk("TextButton", {
+            Size = size, Position = pos, BackgroundColor3 = Color3.fromRGB(228, 228, 228), Text = text,
+            TextColor3 = C.black, Font = Enum.Font.GothamBold, TextSize = TXT, BorderSizePixel = 0,
+            AutoButtonColor = false, ClipsDescendants = true,
+        }, row)
+        corner(b, 8)
+        b.MouseButton1Down:Connect(function(x) ripple(b, x, C.black) end)
+        b.MouseEnter:Connect(function() tw(b, 0.15, { BackgroundColor3 = C.white }) end)
+        b.MouseLeave:Connect(function() tw(b, 0.15, { BackgroundColor3 = Color3.fromRGB(228, 228, 228) }) end)
+        b.MouseButton1Click:Connect(cbk)
+        return b
+    end
+    if bText then
+        btn(aText, UDim2.new(0, 0, 0, 0), UDim2.new(0.5, -3, 1, 0), aCb)
+        btn(bText, UDim2.new(0.5, 3, 0, 0), UDim2.new(0.5, -3, 1, 0), bCb)
+    else
+        btn(aText, UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 1, 0), aCb)
+    end
+end
+
+local function makeCard(parent, order, color)
+    local card = mk("Frame", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C.panel,
+        BorderSizePixel = 0, LayoutOrder = order,
+    }, parent)
+    corner(card, 8)
+    mk("UIStroke", { Color = C.white, Thickness = 1, Transparency = 0.88 }, card)
+    mk("UIPadding", {
+        PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10),
+    }, card)
+    return mk("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = "",
+        TextColor3 = color or C.dim, Font = Enum.Font.Code, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true,
+    }, card)
+end
+
+-- ---------------- window behaviour (needed by the buttons below) ----------------
+local restoreBtn
+local RB = isMobile and 48 or 42
+
+local function showMain()
+    if isOpen or not introDone then return end
+    isOpen = true
+    local w, h = calcSize()
+    local rp = restoreBtn.Position
+    main.Position = clampPos(rp.X.Offset, rp.Y.Offset, w, h)
+    main.Size = UDim2.new(0, w, 0, 0)
+    main.Visible = true
+    tw(restoreBtn, 0.15, { Size = UDim2.new(0, 0, 0, 0) })
+    task.delay(0.16, function()
+        if isOpen then restoreBtn.Visible = false end
+    end)
+    tw(main, 0.4, { Size = UDim2.new(0, w, 0, h) }, Enum.EasingStyle.Back)
+end
+
+local function hideMain()
+    if not isOpen or not introDone then return end
+    isOpen = false
+    restoreBtn.Position = clampPos(main.Position.X.Offset, main.Position.Y.Offset, RB, RB)
+    local t = tw(main, 0.25, { Size = UDim2.new(0, main.AbsoluteSize.X, 0, 0) }, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+    t.Completed:Connect(function()
+        if not isOpen then
+            main.Visible = false
+            restoreBtn.Size = UDim2.new(0, 0, 0, 0)
+            restoreBtn.Visible = true
+            tw(restoreBtn, 0.35, { Size = UDim2.new(0, RB, 0, RB) }, Enum.EasingStyle.Back)
+        end
+    end)
+end
+
+local function closeMain()
+    local t = tw(main, 0.25, { Size = UDim2.new(0, main.AbsoluteSize.X, 0, 0) }, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+    t.Completed:Connect(function() gui:Destroy() end)
+end
+
+-- ---------------- MAIN PAGE ----------------
+local function fmtMs(v) return string.format("%.0f ms", v) end
+local function fmtStuds(v) return string.format("%.0f studs", v) end
+
+makeSection(pageMain, "Defense", 1)
+
+-- Auto Parry: its settings appear right under the toggle while it is ON
+local parryBox = makeGroup(pageMain, "Auto Parry (Greatsword)", 10, false, function(v) Settings.AutoParry = v end)
+makeSlider(parryBox, "Parry Reach", 6, 40, 1, Settings.ParryReach, fmtStuds, function(v) Settings.ParryReach = v end, 1)
+makeSlider(parryBox, "Parry Lead", 0, 300, 10, Settings.ParryLead * 1000, fmtMs, function(v) Settings.ParryLead = v / 1000 end, 2)
+makeSlider(parryBox, "Parry Hold", 50, 600, 10, Settings.ParryHold * 1000, fmtMs, function(v) Settings.ParryHold = v / 1000 end, 3)
+makeSlider(parryBox, "Unlearned Delay", 0, 500, 10, Settings.ParryDelay * 1000, fmtMs, function(v) Settings.ParryDelay = v / 1000 end, 4)
+makeButtonRow(parryBox, "Test Parry", function()
+    if Settings.InstantMode then pulseLoop("parry", nil, nil, nil, nil, "test")
+    else performParry(nil, nil, nil, nil, "test") end
+end, nil, nil, 5)
+
+-- Auto Dodge
+local dodgeBox = makeGroup(pageMain, "Auto Dodge (Katana)", 20, false, function(v) Settings.AutoDodge = v end)
+makeSlider(dodgeBox, "Dodge Reach", 6, 40, 1, Settings.DodgeReach, fmtStuds, function(v) Settings.DodgeReach = v end, 1)
+makeSlider(dodgeBox, "Dodge Lead", 0, 300, 10, Settings.DodgeLead * 1000, fmtMs, function(v) Settings.DodgeLead = v / 1000 end, 2)
+makeSlider(dodgeBox, "Unlearned Delay", 0, 500, 10, Settings.DodgeDelay * 1000, fmtMs, function(v) Settings.DodgeDelay = v / 1000 end, 3)
+makeButtonRow(dodgeBox, "Test Dodge", function()
+    if Settings.InstantMode then pulseLoop("dodge", nil, nil, nil, nil, "test")
+    else performDodge(nil, nil, nil, nil, "test") end
+end, nil, nil, 4)
+
+-- Auto Hit (never swings into an enemy parry / dodge)
+local hitBox = makeGroup(pageMain, "Auto Hit", 24, false, function(v) Settings.AutoHit = v end)
+makeSlider(hitBox, "Hit Range", 5, 30, 1, Settings.HitRange, fmtStuds, function(v) Settings.HitRange = v end, 1)
+
+makeToggle(pageMain, "Anti-bait (non-instant mode)", Settings.AntiBait, function(v) Settings.AntiBait = v end, 30)
+makeToggle(pageMain, "Team check (2v2)", Settings.TeamCheck, function(v) Settings.TeamCheck = v end, 31)
+
+makeSection(pageMain, "Experimental", 32)
+makeToggle(pageMain, "Instant mode (fire on swing start)", Settings.InstantMode, function(v) Settings.InstantMode = v end, 33)
+makeToggle(pageMain, "Bypass cooldowns", Settings.BypassCD, function(v) Settings.BypassCD = v end, 34)
+
+makeSection(pageMain, "Visuals", 35)
+local espBox = makeGroup(pageMain, "Range ESP (reach ring)", 40, Settings.ESP, function(v) Settings.ESP = v end)
+makeToggle(espBox, "Also show detect range", Settings.ESPDetect, function(v) Settings.ESPDetect = v end, 1)
+local pespBox = makeGroup(pageMain, "Player ESP (red = enemy, green = team)", 42, Settings.PlayerESP, function(v) Settings.PlayerESP = v end)
+makeSlider(pespBox, "ESP Range", 20, 200, 5, Settings.ESPRange, fmtStuds, function(v) Settings.ESPRange = v end, 1)
+
+makeSection(pageMain, "Misc", 50)
+makeToggle(pageMain, "Simple bubble (no animation)", Settings.SimpleBubble, function(v) Settings.SimpleBubble = v end, 55)
+local advBox = makeGroup(pageMain, "Advanced settings", 60, false, function() end)
+makeToggle(advBox, "Defend unclassified anims", Settings.SmartDetect, function(v) Settings.SmartDetect = v end, 1)
+makeToggle(advBox, "Ping compensation", Settings.PingComp, function(v) Settings.PingComp = v end, 2)
+makeSlider(advBox, "Ping Extra", 0, 300, 10, Settings.PingExtra, function(v) return string.format("+%.0f ms", v) end, function(v) Settings.PingExtra = v end, 3)
+makeSlider(advBox, "Detect Range", 10, 70, 1, Settings.Range, fmtStuds, function(v) Settings.Range = v end, 4)
+makeSlider(advBox, "Height Tolerance", 5, 60, 1, Settings.VertRange, fmtStuds, function(v) Settings.VertRange = v end, 5)
+makeSlider(advBox, "Lookahead (lunge predict)", 0, 500, 10, Settings.Lookahead * 1000, fmtMs, function(v) Settings.Lookahead = v / 1000 end, 6)
+makeSlider(advBox, "Spam gap (lower = faster)", 20, 200, 10, Settings.PulseGap * 1000, fmtMs, function(v) Settings.PulseGap = v / 1000 end, 7)
+
+makeSection(pageMain, "Actions", 70)
+makeButtonRow(pageMain, "Reset Learned", function()
+        for k in pairs(timing) do timing[k] = nil end
+        markDirty()
+        log("learned timing cleared")
+        toast("Learned timing cleared", false)
+    end,
+    "Reset Stats", function()
+        Stats = newStats()
+        log("stats cleared")
+        toast("Stats cleared", false)
+    end, 71)
+makeButtonRow(pageMain, "Hide UI", function() hideMain() end,
+    "Close", function() closeMain() end, 72)
+
+if not isMobile then
+    mk("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, Text = "RightShift: hide / show  |  drag the title bar to move",
+        TextColor3 = C.dim, Font = Enum.Font.Gotham, TextSize = 10, LayoutOrder = 73,
+    }, pageMain)
+end
+
+-- ---------------- DEBUG PAGE ----------------
+makeSection(pageDebug, "Debugging", 0)
+makeToggle(pageDebug, "Console prints", Settings.Debug, function(v) Settings.Debug = v end, 1)
+
+local reportBox
+makeButtonRow(pageDebug, "Copy Report", function()
+    local rep = buildReport()
+    local fn = setclipboard or toclipboard
+    if fn then
+        local ok = pcall(fn, rep)
+        log(ok and "report copied to clipboard" or "clipboard copy failed")
+        toast(ok and "Report copied" or "Copy failed", ok)
+        if not ok and reportBox then reportBox.Text = rep; reportBox.Visible = true end
+    else
+        reportBox.Text = rep
+        reportBox.Visible = true
+        log("no clipboard function; report shown below, select all and copy")
+    end
+end, "Clear Log", function()
+    logBuf = {}
+    Stats = newStats()
+    if reportBox then reportBox.Visible = false end
+    log("log + stats cleared")
+end, 2)
+
+local infoLbl = makeCard(pageDebug, 3, C.text)
+local logLbl = makeCard(pageDebug, 4, C.dim)
+
+reportBox = mk("TextBox", {
+    Size = UDim2.new(1, 0, 0, 130), BackgroundColor3 = C.panel, TextColor3 = C.text, Font = Enum.Font.Code,
+    TextSize = 10, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+    TextWrapped = true, MultiLine = true, ClearTextOnFocus = false, Text = "", Visible = false,
+    BorderSizePixel = 0, LayoutOrder = 5,
+}, pageDebug)
+corner(reportBox, 8)
+
+refreshInfo = function()
+    local char = LocalPlayer.Character
+    local function attr(n) return tostring(char and char:GetAttribute(n)) end
+    infoLbl.Text = string.format(
+        "Weapon: %s | ping %.0fms\nIncombat=%s Stunned=%s ParryCD=%s\nParries: %d fired, %d ok, %d noCD\nDodges: %d fired, %d accepted, %d ignored, %d success\nBaits skipped: %d | cancelled: %d\nHits taken: %d (late %d, early %d, inside %d, no-def %d)\nLearned anims: %d\nParry success: %d",
+        tostring((getWeapon())), pingSec() * 1000,
+        attr("Incombat"), attr("Stunned"), attr("ParryCD"),
+        Stats.parries, Stats.accepted, Stats.noCD,
+        Stats.dodges, Stats.dodgeAccepted, Stats.dodgeIgnored, Stats.dodgeSuccess,
+        Stats.baited, Stats.cancelled,
+        Stats.hits, Stats.hitLate, Stats.hitEarly, Stats.hitInside, Stats.hitNoDef,
+        (function() local n = 0 for _, v in pairs(timing) do if v.hit then n = n + 1 end end return n end)(),
+        Stats.parrySuccess)
+end
+
+onLog = function()
+    if activeTab ~= debugTab then return end
+    local first = math.max(1, #logBuf - 24)
+    local out = {}
+    for i = first, #logBuf do out[#out + 1] = logBuf[i] end
+    logLbl.Text = table.concat(out, "\n")
+end
+
+-- ---------------- restore bubble: animated V-E-R-S-U-S, or a simple static VERSUS ----------------
+restoreBtn = mk("TextButton", {
+    Size = UDim2.new(0, 0, 0, 0), Position = UDim2.new(0, 20, 0, 60), BackgroundColor3 = C.white, Text = "",
+    BorderSizePixel = 0, Visible = false, AutoButtonColor = false, ZIndex = 5,
+}, gui)
+round(restoreBtn)
+
+local rbStroke = mk("UIStroke", { Color = C.white, Thickness = 2.5, Transparency = 0.1 }, restoreBtn)
+local rbGrad = mk("UIGradient", {
+    Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, C.white), ColorSequenceKeypoint.new(0.5, Color3.fromRGB(40, 40, 40)),
+        ColorSequenceKeypoint.new(1, C.white),
+    }),
+}, rbStroke)
+local rbSpin = TweenService:Create(rbGrad, TweenInfo.new(1.6, Enum.EasingStyle.Linear, Enum.EasingDirection.Out, -1), { Rotation = 360 })
+local rbPulse = TweenService:Create(rbStroke, TweenInfo.new(0.5, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { Thickness = 4 })
+rbSpin:Play(); rbPulse:Play()
+
+local BASE = UDim2.new(0.6, 0, 0.6, 0)
+local CEN = UDim2.new(0.5, 0, 0.5, 0)
+
+local letterLbl = mk("TextLabel", {
+    AnchorPoint = Vector2.new(0.5, 0.5), Position = CEN, Size = BASE,
+    BackgroundTransparency = 1, Text = "V", TextColor3 = C.black, Font = Enum.Font.GothamBlack,
+    TextScaled = true, ZIndex = 6,
+}, restoreBtn)
+mk("UITextSizeConstraint", { MaxTextSize = 26, MinTextSize = 8 }, letterLbl)
+
+local logoLbl = mk("ImageLabel", {
+    AnchorPoint = Vector2.new(0.5, 0.5), Position = CEN, Size = UDim2.new(0.85, 0, 0.85, 0),
+    BackgroundTransparency = 1, ImageTransparency = 1, ScaleType = Enum.ScaleType.Fit, ZIndex = 6, Image = "",
+}, restoreBtn)
+local wordLbl = mk("TextLabel", {
+    AnchorPoint = Vector2.new(0.5, 0.5), Position = CEN, Size = UDim2.new(0.86, 0, 0.3, 0),
+    BackgroundTransparency = 1, Text = "VERSUS", TextColor3 = C.white, Font = Enum.Font.GothamBlack,
+    TextScaled = true, TextTransparency = 1, ZIndex = 6,
+}, restoreBtn)
+local wordGrad = mk("UIGradient", {
+    Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(90, 90, 90)), ColorSequenceKeypoint.new(0.5, C.white),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(90, 90, 90)),
+    }),
+    Offset = Vector2.new(-1, 0),
+}, wordLbl)
+
+local function pulseRing()
+    local ring = mk("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = CEN, Size = UDim2.new(1, 0, 1, 0),
+        BackgroundTransparency = 1, ZIndex = 4,
+    }, restoreBtn)
+    round(ring)
+    local rs = mk("UIStroke", { Color = C.white, Thickness = 2, Transparency = 0.1 }, ring)
+    tw(ring, 0.7, { Size = UDim2.new(1.9, 0, 1.9, 0) }, Enum.EasingStyle.Quad)
+    tw(rs, 0.7, { Transparency = 1 })
+    task.delay(0.75, function() ring:Destroy() end)
+end
+
+local function spark(n)
+    for _ = 1, n do
+        local a = math.random() * math.pi * 2
+        local d = RB * (0.55 + math.random() * 0.55)
+        local s = mk("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5), Position = CEN, Size = UDim2.new(0, 3, 0, 3),
+            BackgroundColor3 = C.white, BorderSizePixel = 0, ZIndex = 7,
+        }, restoreBtn)
+        round(s)
+        tw(s, 0.45 + math.random() * 0.3, {
+            Position = UDim2.new(0.5, math.cos(a) * d, 0.5, math.sin(a) * d),
+            BackgroundTransparency = 1, Size = UDim2.new(0, 1, 0, 1),
+        }, Enum.EasingStyle.Quad)
+        task.delay(0.9, function() s:Destroy() end)
+    end
+end
+
+local function echo()
+    for i = 1, 3 do
+        local g = letterLbl:Clone()
+        local cst = g:FindFirstChildOfClass("UITextSizeConstraint")
+        if cst then cst:Destroy() end
+        g.ZIndex = 5
+        g.TextColor3 = Color3.fromRGB(120, 120, 120)
+        g.Parent = restoreBtn
+        local s = 0.6 + i * 0.35
+        tw(g, 0.35 + i * 0.1, { Size = UDim2.new(s, 0, s, 0), TextTransparency = 1 }, Enum.EasingStyle.Quad)
+        task.delay(0.9, function() g:Destroy() end)
+    end
+end
+
+local function flashInv()
+    restoreBtn.BackgroundColor3 = C.black
+    letterLbl.TextColor3 = C.white
+    tw(restoreBtn, 0.35, { BackgroundColor3 = C.white })
+    tw(letterLbl, 0.35, { TextColor3 = C.black })
+end
+
+local function resetLetter()
+    letterLbl.Size = BASE
+    letterLbl.Position = CEN
+    letterLbl.Rotation = 0
+    letterLbl.TextTransparency = 0
+    letterLbl.TextColor3 = C.black
+    restoreBtn.BackgroundColor3 = C.white
+end
+
+local FX = {}
+FX.drop = function()
+    letterLbl.Position = UDim2.new(0.5, 0, -0.7, 0); letterLbl.TextTransparency = 0.7
+    tw(letterLbl, 0.55, { Position = CEN, TextTransparency = 0 }, Enum.EasingStyle.Bounce)
+    task.delay(0.5, pulseRing)
+end
+FX.flip = function()
+    letterLbl.Size = UDim2.new(0, 0, 0.6, 0)
+    tw(letterLbl, 0.45, { Size = BASE }, Enum.EasingStyle.Back)
+    flashInv()
+end
+FX.spin = function()
+    letterLbl.Rotation = -540; letterLbl.Size = UDim2.new(0.05, 0, 0.05, 0); letterLbl.TextTransparency = 0.5
+    tw(letterLbl, 0.6, { Rotation = 0, Size = BASE, TextTransparency = 0 }, Enum.EasingStyle.Quint)
+end
+FX.glitch = function()
+    task.spawn(function()
+        for _ = 1, 7 do
+            letterLbl.Position = UDim2.new(0.5, math.random(-5, 5), 0.5, math.random(-4, 4))
+            letterLbl.TextTransparency = math.random() * 0.7
+            letterLbl.Rotation = math.random(-12, 12)
+            task.wait(0.04)
+        end
+        letterLbl.Position = CEN; letterLbl.TextTransparency = 0; letterLbl.Rotation = 0
+        spark(5)
+    end)
+end
+FX.slide = function()
+    letterLbl.Position = UDim2.new(-0.7, 0, 0.5, 0)
+    tw(letterLbl, 0.45, { Position = CEN }, Enum.EasingStyle.Back)
+    task.delay(0.15, echo)
+end
+FX.zoom = function()
+    letterLbl.Size = UDim2.new(2, 0, 2, 0); letterLbl.TextTransparency = 1
+    tw(letterLbl, 0.5, { Size = BASE, TextTransparency = 0 }, Enum.EasingStyle.Quint)
+    task.delay(0.45, pulseRing)
+end
+FX.swing = function()
+    letterLbl.Rotation = 70; letterLbl.Position = UDim2.new(0.5, 0, 0.5, -6)
+    tw(letterLbl, 0.7, { Rotation = 0, Position = CEN }, Enum.EasingStyle.Elastic)
+    task.delay(0.3, echo)
+end
+FX.burst = function()
+    letterLbl.Size = UDim2.new(0.05, 0, 0.05, 0)
+    tw(letterLbl, 0.4, { Size = BASE }, Enum.EasingStyle.Back)
+    flashInv()
+    spark(16)
+    task.delay(0.1, echo)
+    task.delay(0.25, pulseRing)
+end
+local POOL = { "drop", "flip", "spin", "glitch", "slide", "zoom", "swing" }
+
+local function shuffled()
+    local t = table.clone(POOL)
+    for i = #t, 2, -1 do
+        local j = math.random(i)
+        t[i], t[j] = t[j], t[i]
+    end
+    return t
+end
+
+local function interlude()
+    tw(restoreBtn, 0.25, { BackgroundColor3 = C.black })
+    tw(letterLbl, 0.2, { TextTransparency = 1 })
+    task.wait(0.25)
+    local useLogo = logoImage ~= nil and logoLbl.IsLoaded
+    if useLogo then
+        logoLbl.Rotation = -180; logoLbl.Size = UDim2.new(0.1, 0, 0.1, 0); logoLbl.ImageTransparency = 1
+        tw(logoLbl, 0.6, { Rotation = 0, Size = UDim2.new(0.85, 0, 0.85, 0), ImageTransparency = 0 }, Enum.EasingStyle.Back)
+    else
+        wordLbl.TextTransparency = 1; wordGrad.Offset = Vector2.new(-1, 0)
+        tw(wordLbl, 0.3, { TextTransparency = 0 })
+        tw(wordGrad, 1.1, { Offset = Vector2.new(1, 0) }, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+    end
+    spark(8)
+    pulseRing()
+    task.wait(1.3)
+    if useLogo then
+        tw(logoLbl, 0.3, { ImageTransparency = 1, Size = UDim2.new(1.3, 0, 1.3, 0) })
+    else
+        tw(wordLbl, 0.3, { TextTransparency = 1 })
+    end
+    task.wait(0.3)
+    resetLetter()
+end
+
+local wasSimple = false
+local function applySimple(on)
+    if on then
+        rbSpin:Cancel(); rbPulse:Cancel()
+        rbGrad.Rotation = 0
+        rbStroke.Thickness = 2.5
+        restoreBtn.BackgroundColor3 = C.white
+        logoLbl.ImageTransparency = 1
+        wordGrad.Enabled = false
+        wordLbl.Size = UDim2.new(0.88, 0, 0.3, 0)
+        wordLbl.TextColor3 = C.black
+        wordLbl.TextTransparency = 0
+        letterLbl.TextTransparency = 1
+    else
+        wordGrad.Enabled = true
+        wordLbl.TextColor3 = C.white
+        wordLbl.TextTransparency = 1
+        resetLetter()
+        rbSpin:Play(); rbPulse:Play()
+    end
+end
+
+task.spawn(function()
+    local LET = { "V", "E", "R", "S", "U", "S" }
+    while gui.Parent do
+        if Settings.SimpleBubble then
+            if not wasSimple then wasSimple = true; applySimple(true) end
+            letterLbl.TextTransparency = 1 -- keeps any in-flight effect from showing
+            task.wait(0.3)
+        elseif not restoreBtn.Visible or restoreBtn.AbsoluteSize.X < 10 then
+            if wasSimple then wasSimple = false; applySimple(false) end
+            task.wait(0.3)
+        else
+            if wasSimple then wasSimple = false; applySimple(false) end
+            if logoImage and logoLbl.Image ~= logoImage then logoLbl.Image = logoImage end
+            local order = shuffled()
+            for i = 1, #LET do
+                if not gui.Parent or Settings.SimpleBubble then break end
+                resetLetter()
+                letterLbl.Text = LET[i]
+                FX[(i == #LET) and "burst" or order[i]]()
+                task.wait(1)
+            end
+            if restoreBtn.Visible and not Settings.SimpleBubble then interlude() end
+        end
+    end
+end)
+
+hideBtn.MouseButton1Click:Connect(hideMain)
+closeBtn.MouseButton1Click:Connect(closeMain)
+
+makeDraggable(title, main, nil)
+makeDraggable(restoreBtn, restoreBtn, showMain)
+
+track(UserInputService.InputBegan:Connect(function(i, processed)
+    if processed then return end
+    if i.KeyCode == Enum.KeyCode.RightShift then
+        if isOpen then hideMain() else showMain() end
+    end
+end))
+
+local function relayout()
+    if not isOpen or not introDone then return end
+    local w, h = calcSize()
+    main.Size = UDim2.new(0, w, 0, h)
+    main.Position = clampPos(main.Position.X.Offset, main.Position.Y.Offset, w, h)
+end
+if workspace.CurrentCamera then
+    track(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(relayout))
+end
+
+-- animated border + title shimmer
+local animT = 0
+local function flashBorder()
+    tw(mainStroke, 0.08, { Thickness = 4, Transparency = 0 })
+    task.delay(0.12, function()
+        tw(mainStroke, 0.35, { Thickness = 1.5, Transparency = 0.15 })
+    end)
+end
+track(RunService.Heartbeat:Connect(function(dt)
+    if not main.Visible then return end
+    animT = animT + dt
+    strokeGrad.Rotation = (animT * 50) % 360
+    titleGrad.Offset = Vector2.new(math.sin(animT * 1.5) * 0.35, 0)
+end))
+
+-- every time a parry / dodge is really pressed: border flash, toast, and the floor ring flashes
+fireHook = function(kind)
+    if main.Visible then
+        flashBorder()
+        toast(kind == "parry" and "PARRY" or "DODGE", true)
+    end
+    tw(reachFill, 0.06, { Transparency = 0.45 })
+    tw(reachRing, 0.06, { Transparency = 0 })
+    task.delay(0.12, function()
+        tw(reachFill, 0.45, { Transparency = 0.9 })
+        tw(reachRing, 0.45, { Transparency = 0.25 })
+    end)
+end
+
+task.spawn(function()
+    while gui.Parent do
+        shine.Position = UDim2.new(-0.3, 0, -0.4, 0)
+        tw(shine, 1.3, { Position = UDim2.new(1.2, 0, -0.4, 0) }, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+        task.wait(5)
+    end
+end)
+
+-- ---------------- INTRO ----------------
+local introOverlay
+local function playIntro()
+    introOverlay = mk("Frame", {
+        Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = C.black, BorderSizePixel = 0, ZIndex = 100,
+    }, gui)
+
+    local scan = mk("Frame", {
+        Size = UDim2.new(1, 0, 0, 2), Position = UDim2.new(0, 0, 0, 0), BackgroundColor3 = C.white,
+        BackgroundTransparency = 0.6, BorderSizePixel = 0, ZIndex = 101,
+    }, introOverlay)
+    tw(scan, 1.8, { Position = UDim2.new(0, 0, 1, 0) }, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+
+    local word = mk("Frame", {
+        Size = UDim2.new(0, 240, 0, 64), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, -26),
+        BackgroundTransparency = 1, ZIndex = 101,
+    }, introOverlay)
+    mk("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Center,
+        VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder,
+    }, word)
+    local letters = { "V", "E", "R", "S", "U", "S" }
+    for idx, ch in ipairs(letters) do
+        local l = mk("TextLabel", {
+            Size = UDim2.new(0, 38, 0, 64), BackgroundTransparency = 1, Text = ch, TextColor3 = C.white,
+            Font = Enum.Font.GothamBlack, TextSize = 80, TextTransparency = 1, LayoutOrder = idx, ZIndex = 102,
+        }, word)
+        task.delay(0.25 + 0.12 * (idx - 1), function()
+            tw(l, 0.45, { TextTransparency = 0, TextSize = 46 }, Enum.EasingStyle.Back)
+        end)
+    end
+
+    local sub = mk("TextLabel", {
+        Size = UDim2.new(0, 260, 0, 20), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 28),
+        BackgroundTransparency = 1, Text = "B Y   F R O S T R B L X", TextColor3 = C.gray, TextTransparency = 1,
+        Font = Enum.Font.GothamMedium, TextSize = 12, ZIndex = 102,
+    }, introOverlay)
+    task.delay(1.0, function() tw(sub, 0.6, { TextTransparency = 0 }) end)
+
+    local barBg = mk("Frame", {
+        Size = UDim2.new(0, 180, 0, 2), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 64),
+        BackgroundColor3 = C.off, BorderSizePixel = 0, ZIndex = 102,
+    }, introOverlay)
+    local barFill = mk("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = C.white, BorderSizePixel = 0, ZIndex = 103 }, barBg)
+    task.delay(0.3, function() tw(barFill, 1.7, { Size = UDim2.new(1, 0, 1, 0) }, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut) end)
+
+    task.wait(2.3)
+
+    for _, d in ipairs(introOverlay:GetDescendants()) do
+        if d:IsA("TextLabel") then
+            tw(d, 0.5, { TextTransparency = 1 })
+        elseif d:IsA("Frame") then
+            tw(d, 0.5, { BackgroundTransparency = 1 })
+        end
+    end
+    tw(introOverlay, 0.55, { BackgroundTransparency = 1 })
+    task.wait(0.6)
+    introOverlay:Destroy()
+    introOverlay = nil
+end
+
+task.spawn(function()
+    local ok, err = pcall(playIntro)
+    if not ok then
+        log("intro error: " .. tostring(err))
+        if introOverlay then pcall(function() introOverlay:Destroy() end) end
+    end
+    introDone = true
+    main.Size = UDim2.new(0, W0, 0, 0)
+    main.Visible = true
+    tw(main, 0.55, { Size = UDim2.new(0, W0, 0, H0) }, Enum.EasingStyle.Back)
+    task.wait(0.25)
+    selectTab(mainTab)
+    toast("Versus loaded", true)
+end)
+
+-- ---------------- background loops ----------------
+task.spawn(function()
+    while gui.Parent do
+        task.wait(0.5)
+        refreshCbStatus()
+        pcall(hookToolRemotes)
+        pcall(hookFeedback)
+        if activeTab == debugTab then refreshInfo() end
+    end
+end)
+
+task.spawn(function()
+    while gui.Parent do
+        task.wait(5)
+        if dirty then
+            dirty = false
+            pcall(function()
+                if writefile then writefile(SAVE_FILE, HttpService:JSONEncode(timing)) end
+            end)
+        end
+    end
+end)
+end
+
+local okGui, errGui = pcall(buildGui)
+if not okGui then
+    warn("[Versus] GUI failed: " .. tostring(errGui))
+    log("GUI error: " .. tostring(errGui))
+    pcall(function()
+        for _, n in ipairs({ "KatanaAD", "VersusAD" }) do
+            local o = PlayerGui:FindFirstChild(n)
+            if o then o:Destroy() end
+        end
+        local g = Instance.new("ScreenGui")
+        g.Name = "VersusAD"
+        g.ResetOnSpawn = false
+        g.IgnoreGuiInset = true
+        g.DisplayOrder = 9999
+        g.Parent = PlayerGui
+        local f = Instance.new("Frame")
+        f.Size = UDim2.new(0, 300, 0, 240)
+        f.Position = UDim2.new(0, 20, 0, 60)
+        f.BackgroundColor3 = Color3.fromRGB(20, 20, 30)
+        f.Active = true
+        f.Draggable = true
+        f.Parent = g
+        local t = Instance.new("TextBox")
+        t.Size = UDim2.new(1, -16, 0, 100)
+        t.Position = UDim2.new(0, 8, 0, 8)
+        t.BackgroundColor3 = Color3.fromRGB(40, 20, 25)
+        t.TextColor3 = Color3.fromRGB(255, 190, 190)
+        t.Font = Enum.Font.Code
+        t.TextSize = 11
+        t.TextWrapped = true
+        t.MultiLine = true
+        t.ClearTextOnFocus = false
+        t.TextXAlignment = Enum.TextXAlignment.Left
+        t.TextYAlignment = Enum.TextYAlignment.Top
+        t.Text = "Versus GUI error (send this to the developer):\n" .. tostring(errGui)
+        t.Parent = f
+        local function toggleBtn(text, y, key)
+            local b = Instance.new("TextButton")
+            b.Size = UDim2.new(1, -16, 0, 34)
+            b.Position = UDim2.new(0, 8, 0, y)
+            b.BackgroundColor3 = Color3.fromRGB(60, 60, 80)
+            b.TextColor3 = Color3.fromRGB(240, 240, 250)
+            b.Font = Enum.Font.GothamBold
+            b.TextSize = 13
+            b.Text = text .. ": OFF"
+            b.Parent = f
+            b.MouseButton1Click:Connect(function()
+                Settings[key] = not Settings[key]
+                b.Text = text .. (Settings[key] and ": ON" or ": OFF")
+                b.BackgroundColor3 = Settings[key] and Color3.fromRGB(60, 160, 100) or Color3.fromRGB(60, 60, 80)
+            end)
+        end
+        toggleBtn("Auto Parry", 114, "AutoParry")
+        toggleBtn("Auto Dodge", 152, "AutoDodge")
+        toggleBtn("Auto Hit", 190, "AutoHit")
+    end)
+end
+
+log("Versus loaded")
+print("[AD] Versus | By FrostRblx loaded.")
